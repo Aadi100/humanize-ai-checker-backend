@@ -1,0 +1,45 @@
+# Production reverse proxy: serves the built React app and proxies /api to FastAPI.
+#
+# 1. cd frontend && npm ci && npm run build   -> copy frontend/dist to /var/www/humanizer
+# 2. Run the API bound to localhost only:
+#      uvicorn app.main:app --host 127.0.0.1 --port 8000 --workers 2
+# 3. In backend/.env set TRUSTED_PROXY_COUNT=1 (nginx is one proxy hop).
+#    If Cloudflare sits in front of nginx as well, use 2.
+# 4. Set CORS_ORIGINS to your public origin, e.g. https://example.com
+
+server {
+    listen 80;
+    server_name example.com;
+    # Redirect to HTTPS once certificates are set up (e.g. certbot --nginx).
+
+    root /var/www/humanizer;
+    index index.html;
+
+    # Essays (15k chars) + up to 3 reference texts (100k chars each) fit well under 1 MB.
+    client_max_body_size 1m;
+
+    add_header X-Content-Type-Options "nosniff" always;
+    add_header Referrer-Policy "strict-origin-when-cross-origin" always;
+
+    location /api/ {
+        proxy_pass http://127.0.0.1:8000;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        # Overwrite (don't append to) any client-supplied X-Forwarded-For so it can't be spoofed
+        # when nginx is the first hop. Use $proxy_add_x_forwarded_for behind another proxy.
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        # Smart AI rewrites and web plagiarism searches can take a while.
+        proxy_read_timeout 90s;
+    }
+
+    location /assets/ {
+        expires 1y;
+        add_header Cache-Control "public, immutable";
+        try_files $uri =404;
+    }
+
+    location / {
+        try_files $uri /index.html;
+    }
+}

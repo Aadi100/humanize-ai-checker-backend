@@ -1,0 +1,60 @@
+from functools import lru_cache
+from pydantic import Field, SecretStr, field_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    """Application settings loaded from environment variables or .env."""
+
+    deepseek_api_key: SecretStr = SecretStr("")
+    deepseek_base_url: str = "https://api.deepseek.com"
+    deepseek_model: str = "deepseek-chat"
+    hf_detector_model: str = "roberta-base-openai-detector"
+    hf_humanizer_model: str = "Vamsi/T5_Paraphrase_Paws"
+    cors_origins: str = "http://localhost:5173,http://127.0.0.1:5173"
+    enable_docs: bool = False
+
+    # MongoDB analytics (local by default; switch to Atlas mongodb+srv:// in .env)
+    mongodb_uri: SecretStr = SecretStr("mongodb://localhost:27017")
+    mongodb_db_name: str = "humanizer_ai_checker"
+    admin_stats_token: SecretStr = SecretStr("")
+    analytics_salt: SecretStr = SecretStr("")
+
+    # Number of reverse proxies in front of the API (nginx, Cloudflare, ...) whose
+    # X-Forwarded-For entries can be trusted. 0 = use the direct socket peer address.
+    trusted_proxy_count: int = Field(default=0, ge=0, le=5)
+
+    # Plagiarism checker web search (Brave Search API). Empty key disables web search.
+    brave_search_api_key: SecretStr = SecretStr("")
+    plagiarism_max_web_queries: int = Field(default=8, ge=1, le=20)
+
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
+
+    @field_validator("deepseek_base_url")
+    @classmethod
+    def validate_https_base_url(cls, value: str) -> str:
+        cleaned = value.strip().rstrip("/")
+        if not cleaned.startswith("https://"):
+            raise ValueError("DEEPSEEK_BASE_URL must use https://")
+        return cleaned
+
+    @field_validator("mongodb_uri")
+    @classmethod
+    def validate_mongodb_uri(cls, value: SecretStr) -> SecretStr:
+        raw = value.get_secret_value().strip()
+        if raw and not (raw.startswith("mongodb://") or raw.startswith("mongodb+srv://")):
+            raise ValueError("MONGODB_URI must start with mongodb:// or mongodb+srv://")
+        return SecretStr(raw)
+
+    @property
+    def cors_origin_list(self) -> list[str]:
+        return [origin.strip() for origin in self.cors_origins.split(",") if origin.strip()]
+
+
+@lru_cache
+def get_settings() -> Settings:
+    return Settings()

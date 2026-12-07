@@ -1,0 +1,205 @@
+from contextlib import asynccontextmanager
+import hmac
+from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException, Query, Request
+from fastapi.concurrency import run_in_threadpool
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+from app.config import get_settings
+from app.schemas import (
+    CapabilitiesResponse,
+    CheckRequest,
+    CheckResponse,
+    HumanizeRequest,
+    HumanizeResponse,
+    PlagiarismRequest,
+    PlagiarismResponse,
+    StatsResponse,
+    VisitResponse,
+)
+from app.security import (
+    check_rate_limiter,
+    get_client_ip,
+    humanize_rate_limiter,
+    plagiarism_rate_limiter,
+    stats_rate_limiter,
+    visit_rate_limiter,
+)
+from app.services.analytics import analytics_service
+from app.services.checker import analyze_text
+from app.services.humanizer import (
+    humanize_cloud,
+    humanize_fast,
+    humanize_local,
+)
+from app.services.ml_runtime import is_ml_installed
+from app.services.plagiarism import check_plagiarism, is_web_search_enabled
+
+settings = get_settings()
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    await analytics_service.connect()
+    try:
+        yield
+    finally:
+        await analytics_service.close()
+
+
+app = FastAPI(
+    title="AI Checker & Text Humanizer API",
+    version="1.1.0",
+    lifespan=lifespan,
+    docs_url="/docs" if settings.enable_docs else None,
+    redoc_url="/redoc" if settings.enable_docs else None,
+    openapi_url="/openapi.json" if settings.enable_docs else None,
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=settings.cors_origin_list,
+    allow_credentials=False,
+    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_headers=["Content-Type"],
+)
+
+
+@app.middleware("http")
+async def add_security_headers(request: Request, call_next):
+    response = await call_next(request)
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
+    response.headers["Content-Security-Policy"] = "default-src 'none'; frame-ancestors 'none'"
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+@app.exception_handler(Exception)
+async def unhandled_exception_handler(_request: Request, _exc: Exception) -> JSONResponse:
+    return JSONResponse(status_code=500, content={"detail": "Internal server error."})
+
+
+@app.get("/api/health")
+def health() -> dict[str, str]:
+    return {"status": "ok"}
+
+
+@app.get("/api/capabilities", response_model=CapabilitiesResponse)
+def get_capabilities() -> CapabilitiesResponse:
+    return CapabilitiesResponse(
+        fast=True,
+        cloud=bool(settings.deepseek_api_key.get_secret_value().strip()),
+        local=is_ml_installed(),
+        web_search=is_web_search_enabled(),
+    )
+
+
+@app.post("/api/visit", response_model=VisitResponse, dependencies=[Depends(visit_rate_limiter.check)])
+async def record_visit(request: Request) -> VisitResponse:
+    recorded = await analytics_service.record_event("visit", get_client_ip(request))
+    return VisitResponse(recorded=recorded)
+
+
+@app.post("/api/check", response_model=CheckResponse, dependencies=[Depends(check_rate_limiter.check)])
+async def check_text(request: Request, payload: CheckRequest, background: BackgroundTasks) -> CheckResponse:
+    result = await run_in_threadpool(analyze_text, payload.text, payload.use_ml_detector)
+    # Analytics runs after the response is sent so a slow/unavailable DB never delays users.
+    background.add_task(
+        analytics_service.record_event,
+        "check",
+        get_client_ip(request),
+        word_count=result.metrics.word_count,
+        before_score=result.overall_score,
+    )
+    return result
+
+
+@app.post("/api/humanize", response_model=HumanizeResponse, dependencies=[Depends(humanize_rate_limiter.check)])
+async def humanize_text(request: Request, payload: HumanizeRequest, background: BackgroundTasks) -> HumanizeResponse:
+    before_check = await run_in_threadpool(analyze_text, payload.text, payload.use_ml_detector)
+
+    if payload.mode == "cloud":
+        rewritten, notes = await humanize_cloud(
+            payload.text,
+            tone=payload.tone,
+            strength=payload.strength,
+        )
+    elif payload.mode == "local":
+        rewritten, notes = await run_in_threadpool(
+            humanize_local,
+            payload.text,
+            payload.tone,
+            payload.strength,
+        )
+    else:
+        rewritten, notes = humanize_fast(
+            payload.text,
+            tone=payload.tone,
+            strength=payload.strength,
+        )
+
+    after_check = await run_in_threadpool(analyze_text, rewritten, payload.use_ml_detector)
+    background.add_task(
+        analytics_service.record_event,
+        "humanize",
+        get_client_ip(request),
+        mode=payload.mode,
+        tone=payload.tone,
+        strength=payload.strength,
+        word_count=before_check.metrics.word_count,
+        before_score=before_check.overall_score,
+        after_score=after_check.overall_score,
+    )
+    return HumanizeResponse(
+        humanized_text=rewritten,
+        mode_used=payload.mode,
+        before_check=before_check,
+        after_check=after_check,
+        notes=notes,
+    )
+
+
+@app.post(
+    "/api/plagiarism",
+    response_model=PlagiarismResponse,
+    dependencies=[Depends(plagiarism_rate_limiter.check)],
+)
+async def plagiarism_check(
+    request: Request, payload: PlagiarismRequest, background: BackgroundTasks
+) -> PlagiarismResponse:
+    if not payload.references and not payload.search_web:
+        raise HTTPException(
+            status_code=400,
+            detail="Add at least one reference text or turn on web search to compare against.",
+        )
+    if not payload.references and payload.search_web and not is_web_search_enabled():
+        raise HTTPException(
+            status_code=503,
+            detail="Web search is not enabled on this server. Paste or upload a reference text instead.",
+        )
+
+    result = await check_plagiarism(payload)
+    background.add_task(
+        analytics_service.record_event,
+        "plagiarism",
+        get_client_ip(request),
+        mode="web" if result.web_search_used else "reference",
+        word_count=result.word_count,
+        before_score=result.similarity_percent,
+    )
+    return result
+
+
+@app.get("/api/stats", response_model=StatsResponse, dependencies=[Depends(stats_rate_limiter.check)])
+async def get_stats(
+    days: int = Query(default=14, ge=1, le=90),
+    x_admin_token: str | None = Header(default=None, alias="X-Admin-Token"),
+) -> StatsResponse:
+    configured_token = get_settings().admin_stats_token.get_secret_value().strip()
+    if not configured_token:
+        raise HTTPException(status_code=503, detail="Stats endpoint is not configured on this server.")
+    if not x_admin_token or not hmac.compare_digest(x_admin_token.strip(), configured_token):
+        raise HTTPException(status_code=401, detail="Unauthorized.")
+    return await analytics_service.get_stats(days=days)
