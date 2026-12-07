@@ -91,6 +91,7 @@ def test_analytics_backs_off_after_failed_connect(monkeypatch):
     settings = SimpleNamespace(
         mongodb_uri=SecretStr("mongodb://localhost:1"),
         mongodb_db_name="test",
+        site_id="humanizer",
         analytics_salt=SecretStr(""),
     )
     monkeypatch.setattr("app.services.analytics.get_settings", lambda: settings)
@@ -115,6 +116,7 @@ def test_persisted_salt_used_when_env_salt_missing(monkeypatch):
     settings = SimpleNamespace(
         mongodb_uri=SecretStr("mongodb://localhost:27017"),
         mongodb_db_name="test",
+        site_id="humanizer",
         analytics_salt=SecretStr(""),
     )
     monkeypatch.setattr("app.services.analytics.get_settings", lambda: settings)
@@ -126,6 +128,34 @@ def test_persisted_salt_used_when_env_salt_missing(monkeypatch):
     service = AnalyticsService()
     service._connect_sync()
     assert service._salt == "persisted-salt"
+    salt_filter = db.__getitem__.return_value.find_one_and_update.call_args.args[0]
+    assert salt_filter == {"_id": "visitor_salt:humanizer"}
+
+
+def test_events_are_tagged_and_stats_filtered_by_site(monkeypatch):
+    """Several websites share one database: writes carry SITE_ID and every read filters on it."""
+    settings = SimpleNamespace(
+        mongodb_uri=SecretStr("mongodb://localhost:27017"),
+        mongodb_db_name="shared",
+        site_id="humanizer",
+        analytics_salt=SecretStr("fixed-salt"),
+    )
+    monkeypatch.setattr("app.services.analytics.get_settings", lambda: settings)
+    client = MagicMock()
+    collection = client.__getitem__.return_value.__getitem__.return_value
+    collection.aggregate.side_effect = lambda pipeline: iter([])
+    monkeypatch.setattr("app.services.analytics.MongoClient", MagicMock(return_value=client))
+
+    service = AnalyticsService()
+    assert service._record_event_sync("check", "203.0.113.9", word_count=120) is True
+    inserted = collection.insert_one.call_args.args[0]
+    assert inserted["site"] == "humanizer"
+
+    service._get_stats_sync(days=7)
+    pipelines = [c.args[0] for c in collection.aggregate.call_args_list]
+    assert pipelines, "stats should run aggregations"
+    for pipeline in pipelines:
+        assert pipeline[0]["$match"]["site"] == "humanizer"
 
 
 # --- ML cache -------------------------------------------------------------------

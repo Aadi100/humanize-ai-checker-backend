@@ -9,6 +9,7 @@
 #   --www            also serve www.NAME (redirects to NAME). Only for apex domains.
 #   --port N         localhost port for the API (default: 8010; must be free)
 #   --email ADDR     Let's Encrypt expiry-notice email (optional if certbot is already registered)
+#   --site-id ID     name this site's records carry in the shared analytics database (default: humanizer)
 #
 # Safe to re-run: it skips what is already done and never touches other apps' nginx sites,
 # services, system Node.js, firewall or databases. See deploy/common.sh for what it owns.
@@ -24,6 +25,7 @@ main() {
     WITH_WWW=0
     API_PORT=8010
     EMAIL=""
+    SITE_ID="humanizer"
     FRONTEND_REPO="https://github.com/Aadi100/humanize-ai-checker-frontend.git"
 
     while [ $# -gt 0 ]; do
@@ -32,7 +34,8 @@ main() {
             --www) WITH_WWW=1; shift ;;
             --port) API_PORT="${2:-}"; shift 2 ;;
             --email) EMAIL="${2:-}"; shift 2 ;;
-            -h|--help) sed -n '2,16p' "$0"; exit 0 ;;
+            --site-id) SITE_ID="${2:-}"; shift 2 ;;
+            -h|--help) sed -n '2,17p' "$0"; exit 0 ;;
             *) die "Unknown option: $1 (see --help)" ;;
         esac
     done
@@ -43,6 +46,7 @@ main() {
     DOMAIN="${DOMAIN,,}"
     [[ "$API_PORT" =~ ^[0-9]+$ ]] && [ "$API_PORT" -ge 1024 ] && [ "$API_PORT" -le 65535 ] \
         || die "--port must be a number between 1024 and 65535"
+    [[ "$SITE_ID" =~ ^[a-z0-9][a-z0-9_-]{0,39}$ ]] || die "--site-id must be lowercase letters, digits, - or _"
     [ "$script_dir" = "$BACKEND_DIR/deploy" ] \
         || die "Clone the backend repo to $BACKEND_DIR first and run this script from there."
 
@@ -163,8 +167,10 @@ write_backend_env() {
         cp "$BACKEND_DIR/.env.example" "$env"
         set_env "$env" ADMIN_STATS_TOKEN "$(random_secret)"
         set_env "$env" ANALYTICS_SALT "$(random_secret)"
-        # Analytics stays off until you paste a MongoDB Atlas URI here.
+        # Analytics stays off until you paste your MongoDB Atlas URI here.
         set_env "$env" MONGODB_URI ""
+        set_env "$env" MONGODB_DB_NAME "site_analytics"
+        set_env "$env" SITE_ID "$SITE_ID"
     else
         log "Keeping existing backend .env"
     fi
@@ -220,7 +226,8 @@ final_check() {
 
 Next steps:
   1. Optional API keys:  sudo nano $BACKEND_DIR/.env
-       MONGODB_URI=mongodb+srv://...   (Atlas; usage stats. Uses its own database name)
+       MONGODB_URI=mongodb+srv://...   (Atlas usage stats; this VPS's IP must be in Atlas Network Access)
+       MONGODB_DB_NAME=site_analytics  (same name on every website that shares the database)
        DEEPSEEK_API_KEY=...           (Smart AI rewrites)
        BRAVE_SEARCH_API_KEY=...       (web search in the plagiarism checker)
      then: sudo systemctl restart $SERVICE_NAME

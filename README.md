@@ -65,5 +65,16 @@ sudo bash /opt/humanizer/backend/deploy/update.sh                               
 
 API keys (`MONGODB_URI`, `DEEPSEEK_API_KEY`, `BRAVE_SEARCH_API_KEY`) go in `/opt/humanizer/backend/.env`. After editing it, run `sudo systemctl restart humanizer-api`.
 
+### Shared analytics database
+
+One MongoDB database can hold the usage records of all your websites. Every site uses the same `MONGODB_DB_NAME` and its own `SITE_ID`, so each site's stats stay separate:
+
+| Collection | Contents |
+|---|---|
+| `usage_events` | One document per event: `site`, `event_type`, `visitor_hash`, `created_at` (UTC date), plus optional `mode`, `tone`, `strength`, `word_count`, `before_score`, `after_score`. No user text and no raw IP addresses. |
+| `app_meta` | `{_id: "visitor_salt:<site>"}`: each site's salt for daily visitor hashes, used when `ANALYTICS_SALT` is empty. |
+
+This app writes `event_type` values `visit`, `check`, `humanize` and `plagiarism`. Other sites can add their own event types. Indexes start with `site`, so each site's queries only read that site's events. `GET /api/stats` (with the `X-Admin-Token` header) returns this site's numbers only.
+
 * Set `TRUSTED_PROXY_COUNT` to the number of proxies in front of the API: 1 for nginx alone, 2 for Cloudflare plus nginx. Rate limits and visitor counts then use the real client IP from `X-Forwarded-For`. Leave it at `0` when the API is reached directly, so clients can't spoof their IP.
 * Set `CORS_ORIGINS` to your public origin.

@@ -15,7 +15,8 @@ EventType = Literal["visit", "check", "humanize", "plagiarism"]
 
 _EPHEMERAL_SALT = secrets.token_hex(32)
 _RECONNECT_BACKOFF_SECONDS = 30.0
-_SALT_DOC_ID = "visitor_salt"
+EVENTS_COLLECTION = "usage_events"  # shared by every site writing to this database
+META_COLLECTION = "app_meta"
 
 
 def _hash_visitor(client_ip: str, now: datetime, salt: str | None = None) -> str:
@@ -28,9 +29,14 @@ def _hash_visitor(client_ip: str, now: datetime, salt: str | None = None) -> str
 
 
 class AnalyticsService:
-    """Privacy-safe usage and visitor analytics backed by MongoDB (local or Atlas)."""
+    """Privacy-safe usage and visitor analytics backed by MongoDB (local or Atlas).
+
+    The database may be shared with other websites. Each event carries a ``site`` field
+    (SITE_ID) and every read is filtered by it, so sites never mix each other's numbers.
+    """
 
     def __init__(self) -> None:
+        self._site = "humanizer"
         self._client: MongoClient | None = None
         self._collection = None
         self._salt: str | None = None
@@ -39,8 +45,8 @@ class AnalyticsService:
     def _load_or_create_salt(self, db) -> str | None:
         """Persist a generated salt in MongoDB so visitor hashes stay stable across restarts
         when ANALYTICS_SALT is not configured. Atomic upsert keeps multiple workers in sync."""
-        doc = db["app_meta"].find_one_and_update(
-            {"_id": _SALT_DOC_ID},
+        doc = db[META_COLLECTION].find_one_and_update(
+            {"_id": f"visitor_salt:{self._site}"},
             {"$setOnInsert": {"value": secrets.token_hex(32)}},
             upsert=True,
             return_document=True,
@@ -53,14 +59,16 @@ class AnalyticsService:
         uri = settings.mongodb_uri.get_secret_value().strip()
         if not uri:
             return
+        self._site = settings.site_id
         client = None
         try:
             client = MongoClient(uri, serverSelectionTimeoutMS=2000)
             db = client[settings.mongodb_db_name]
-            collection = db["usage_events"]
-            collection.create_index([("created_at", ASCENDING)])
-            collection.create_index([("event_type", ASCENDING), ("created_at", ASCENDING)])
-            collection.create_index([("visitor_hash", ASCENDING), ("created_at", ASCENDING)])
+            collection = db[EVENTS_COLLECTION]
+            # Site-first compound indexes: each site's queries only scan its own events.
+            collection.create_index([("site", ASCENDING), ("created_at", ASCENDING)])
+            collection.create_index([("site", ASCENDING), ("event_type", ASCENDING), ("created_at", ASCENDING)])
+            collection.create_index([("site", ASCENDING), ("visitor_hash", ASCENDING), ("created_at", ASCENDING)])
             if not settings.analytics_salt.get_secret_value().strip():
                 self._salt = self._load_or_create_salt(db)
             self._client = client
@@ -102,6 +110,7 @@ class AnalyticsService:
 
         now = datetime.now(timezone.utc)
         doc = {
+            "site": self._site,
             "event_type": event_type,
             "visitor_hash": _hash_visitor(client_ip, now, self._salt),
             "mode": mode,
@@ -128,14 +137,21 @@ class AnalyticsService:
         seven_days_ago = today_start - timedelta(days=6)
         series_start = today_start - timedelta(days=max(1, days) - 1)
 
+        site = self._site
+
+        def only_this_site(extra: dict | None = None) -> dict:
+            return {"$match": {"site": site, **(extra or {})}}
+
         try:
             counts_by_type = {
                 doc["_id"]: doc["count"]
-                for doc in collection.aggregate([{"$group": {"_id": "$event_type", "count": {"$sum": 1}}}])
+                for doc in collection.aggregate(
+                    [only_this_site(), {"$group": {"_id": "$event_type", "count": {"$sum": 1}}}]
+                )
             }
 
             def count_unique(match: dict) -> int:
-                pipeline = [{"$match": match}, {"$group": {"_id": "$visitor_hash"}}, {"$count": "n"}]
+                pipeline = [only_this_site(match), {"$group": {"_id": "$visitor_hash"}}, {"$count": "n"}]
                 return next(iter(collection.aggregate(pipeline)), {}).get("n", 0)
 
             unique_total = count_unique({})
@@ -145,7 +161,7 @@ class AnalyticsService:
             mode_breakdown = {"fast": 0, "cloud": 0, "local": 0}
             for doc in collection.aggregate(
                 [
-                    {"$match": {"event_type": "humanize", "mode": {"$ne": None}}},
+                    only_this_site({"event_type": "humanize", "mode": {"$ne": None}}),
                     {"$group": {"_id": "$mode", "count": {"$sum": 1}}},
                 ]
             ):
@@ -155,13 +171,13 @@ class AnalyticsService:
             avg_reduction: float | None = None
             for doc in collection.aggregate(
                 [
-                    {
-                        "$match": {
+                    only_this_site(
+                        {
                             "event_type": "humanize",
                             "before_score": {"$ne": None},
                             "after_score": {"$ne": None},
                         }
-                    },
+                    ),
                     {
                         "$group": {
                             "_id": None,
@@ -184,7 +200,7 @@ class AnalyticsService:
                 )
                 for doc in collection.aggregate(
                     [
-                        {"$match": {"created_at": {"$gte": series_start}}},
+                        only_this_site({"created_at": {"$gte": series_start}}),
                         {
                             "$group": {
                                 "_id": {"$dateToString": {"format": "%Y-%m-%d", "date": "$created_at"}},

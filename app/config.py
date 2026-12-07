@@ -14,9 +14,12 @@ class Settings(BaseSettings):
     cors_origins: str = "http://localhost:5173,http://127.0.0.1:5173"
     enable_docs: bool = False
 
-    # MongoDB analytics (local by default; switch to Atlas mongodb+srv:// in .env)
+    # MongoDB analytics (local by default; switch to Atlas mongodb+srv:// in .env).
+    # The database can be shared by several websites: every event is stored in the shared
+    # "usage_events" collection tagged with SITE_ID, and all stats are filtered by it.
     mongodb_uri: SecretStr = SecretStr("mongodb://localhost:27017")
-    mongodb_db_name: str = "humanizer_ai_checker"
+    mongodb_db_name: str = "site_analytics"
+    site_id: str = Field(default="humanizer", pattern=r"^[a-z0-9][a-z0-9_-]{0,39}$")
     admin_stats_token: SecretStr = SecretStr("")
     analytics_salt: SecretStr = SecretStr("")
 
