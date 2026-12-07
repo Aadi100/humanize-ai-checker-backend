@@ -27,8 +27,8 @@ class Settings(BaseSettings):
     # X-Forwarded-For entries can be trusted. 0 = use the direct socket peer address.
     trusted_proxy_count: int = Field(default=0, ge=0, le=5)
 
-    # Plagiarism checker web search (Brave Search API). Empty key disables web search.
-    brave_search_api_key: SecretStr = SecretStr("")
+    # Plagiarism checker web search (Tavily Search API, https://tavily.com). Empty key disables it.
+    tavily_api_key: SecretStr = SecretStr("")
     plagiarism_max_web_queries: int = Field(default=8, ge=1, le=20)
 
     model_config = SettingsConfigDict(

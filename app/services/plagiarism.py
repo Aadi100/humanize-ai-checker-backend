@@ -47,7 +47,7 @@ MAX_CANDIDATES_PER_SENTENCE = 6
 MAX_MATCHES_PER_SENTENCE = 3
 MAX_MATCHED_TEXT_CHARS = 400
 
-BRAVE_SEARCH_URL = "https://api.search.brave.com/res/v1/web/search"
+TAVILY_SEARCH_URL = "https://api.tavily.com/search"
 WEB_RESULTS_PER_QUERY = 5
 WEB_CONCURRENCY = 4
 WEB_TIMEOUT_SECONDS = 10.0
@@ -201,7 +201,7 @@ class SourceIndex:
 
 
 # ---------------------------------------------------------------------------
-# Web search (Brave Search API)
+# Web search (Tavily Search API)
 # ---------------------------------------------------------------------------
 
 _web_cache: "OrderedDict[str, tuple[float, list[dict]]]" = OrderedDict()
@@ -274,22 +274,26 @@ class WebSearchError(Exception):
         self.message = message
 
 
-async def _brave_search(client: httpx.AsyncClient, api_key: str, query: str) -> list[dict]:
+async def _tavily_search(client: httpx.AsyncClient, api_key: str, query: str) -> list[dict]:
     cache_key = hashlib.sha256(query.encode("utf-8")).hexdigest()
     cached = _cache_get(cache_key)
     if cached is not None:
         return cached
 
     try:
-        response = await client.get(
-            BRAVE_SEARCH_URL,
-            params={
-                "q": query,
-                "count": WEB_RESULTS_PER_QUERY,
-                "text_decorations": "false",
-                "extra_snippets": "true",
+        response = await client.post(
+            TAVILY_SEARCH_URL,
+            json={
+                "query": query,
+                "search_depth": "basic",
+                "max_results": WEB_RESULTS_PER_QUERY,
+                "chunks_per_source": 3,
+                # Only pages that contain the quoted phrase: that's what plagiarism looks like.
+                "exact_match": True,
+                "include_answer": False,
+                "include_raw_content": False,
             },
-            headers={"Accept": "application/json", "X-Subscription-Token": api_key},
+            headers={"Accept": "application/json", "Authorization": f"Bearer {api_key}"},
         )
     except httpx.TimeoutException as exc:
         raise WebSearchError("Some web searches timed out; results may be incomplete.") from exc
@@ -298,13 +302,13 @@ async def _brave_search(client: httpx.AsyncClient, api_key: str, query: str) -> 
 
     if response.status_code in (401, 403):
         raise WebSearchError("Web search authentication failed on the server.")
-    if response.status_code == 429:
+    if response.status_code in (429, 432, 433, 434):
         raise WebSearchError("Web search quota or rate limit reached; results may be incomplete.")
     if response.status_code >= 400:
         raise WebSearchError(f"Web search provider returned an error (HTTP {response.status_code}).")
 
     try:
-        raw_results = response.json().get("web", {}).get("results", [])
+        raw_results = response.json().get("results", [])
     except (ValueError, AttributeError) as exc:
         raise WebSearchError("Web search returned an unexpected response.") from exc
 
@@ -315,10 +319,9 @@ async def _brave_search(client: httpx.AsyncClient, api_key: str, query: str) -> 
         url = safe_http_url(item.get("url"))
         if not url:
             continue
-        snippets = [_clean_snippet(item.get("description"))]
-        extra = item.get("extra_snippets")
-        if isinstance(extra, list):
-            snippets.extend(_clean_snippet(s) for s in extra[:5])
+        # Tavily joins the page's matching chunks with " [...] "; index each chunk separately.
+        content = item.get("content") if isinstance(item.get("content"), str) else ""
+        snippets = [_clean_snippet(chunk) for chunk in content.split("[...]")[:6]]
         results.append(
             {
                 "url": url,
@@ -347,7 +350,7 @@ async def _collect_web_sources(
         async def run(query: str) -> list[dict]:
             async with semaphore:
                 try:
-                    return await _brave_search(client, api_key, query)
+                    return await _tavily_search(client, api_key, query)
                 except WebSearchError as exc:
                     warnings.append(exc.message)
                     return []
@@ -371,7 +374,7 @@ async def _collect_web_sources(
 
 
 def is_web_search_enabled() -> bool:
-    return bool(get_settings().brave_search_api_key.get_secret_value().strip())
+    return bool(get_settings().tavily_api_key.get_secret_value().strip())
 
 
 def _verdict(percent: float) -> Literal["Original", "Some Overlap", "High Similarity"]:
@@ -452,7 +455,7 @@ async def check_plagiarism(payload: PlagiarismRequest) -> PlagiarismResponse:
     web_used = False
     web_queries = 0
     if payload.search_web:
-        api_key = settings.brave_search_api_key.get_secret_value().strip()
+        api_key = settings.tavily_api_key.get_secret_value().strip()
         if not api_key:
             warnings.append("Web search is not enabled on this server; only reference texts were compared.")
         else:

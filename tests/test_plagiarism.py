@@ -1,3 +1,4 @@
+import pytest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 from fastapi.testclient import TestClient
@@ -34,9 +35,9 @@ ESSAY = (
 )
 
 
-def _settings(brave_key: str = "", max_queries: int = 8):
+def _settings(tavily_key: str = "", max_queries: int = 8):
     return SimpleNamespace(
-        brave_search_api_key=SecretStr(brave_key),
+        tavily_api_key=SecretStr(tavily_key),
         plagiarism_max_web_queries=max_queries,
         trusted_proxy_count=0,
     )
@@ -136,29 +137,30 @@ def test_query_selection_spreads_and_limits():
     assert picks[0] == 0 and picks[-1] >= 12
 
 
-def _brave_response(results, status=200):
+def _tavily_response(results, status=200):
     resp = MagicMock()
     resp.status_code = status
-    resp.json = lambda: {"web": {"results": results}}
+    resp.json = lambda: {"query": "q", "results": results, "response_time": 0.5}
     return resp
 
 
 def test_web_search_matches_snippets_and_exposes_safe_links(monkeypatch):
     plagiarism._web_cache.clear()
-    monkeypatch.setattr("app.services.plagiarism.get_settings", lambda: _settings("brave-test-key-123"))
+    monkeypatch.setattr("app.services.plagiarism.get_settings", lambda: _settings("tvly-test-key-123"))
     monkeypatch.setattr("app.main.is_web_search_enabled", lambda: True)
 
     results = [
         {
             "url": "https://history.example.org/industrial",
             "title": "The <strong>Industrial</strong> Revolution",
-            "description": "The industrial revolution transformed rural economies into urban manufacturing centers. Read more",
-            "extra_snippets": ["Steam power allowed factories to operate far from rivers and streams."],
+            "content": "The industrial revolution transformed rural economies into urban manufacturing centers. Read more"
+            " [...] Steam power allowed factories to operate far from rivers and streams.",
+            "score": 0.91,
         },
-        {"url": "javascript:alert(1)", "title": "evil", "description": "The industrial revolution transformed rural economies"},
+        {"url": "javascript:alert(1)", "title": "evil", "content": "The industrial revolution transformed rural economies"},
     ]
-    mock_get = AsyncMock(return_value=_brave_response(results))
-    with patch("httpx.AsyncClient.get", new=mock_get):
+    mock_post = AsyncMock(return_value=_tavily_response(results))
+    with patch("httpx.AsyncClient.post", new=mock_post):
         res = client.post("/api/plagiarism", json={"text": ESSAY, "search_web": True})
 
     assert res.status_code == 200
@@ -166,23 +168,25 @@ def test_web_search_matches_snippets_and_exposes_safe_links(monkeypatch):
     assert body["web_search_used"] is True
     assert body["web_queries"] >= 1
     # API key sent server-side only, query is a quoted phrase
-    call = mock_get.call_args
-    assert call.kwargs["headers"]["X-Subscription-Token"] == "brave-test-key-123"
-    assert call.kwargs["params"]["q"].startswith('"')
+    call = mock_post.call_args
+    assert call.kwargs["headers"]["Authorization"] == "Bearer tvly-test-key-123"
+    assert call.kwargs["json"]["query"].startswith('"')
+    assert call.kwargs["json"]["exact_match"] is True
 
     assert [s["type"] for s in body["sources"]] == ["web"]
     assert body["sources"][0]["url"] == "https://history.example.org/industrial"
     assert body["sources"][0]["name"] == "The Industrial Revolution"
     assert body["sentences"][0]["match_type"] == "exact"
-    # Sentence 2 was matched via an extra snippet
+    # Sentence 2 was matched via the second content chunk
     assert body["sentences"][1]["match_type"] in ("near", "exact")
     assert "javascript" not in res.text
 
 
-def test_web_search_quota_error_degrades_gracefully(monkeypatch):
+@pytest.mark.parametrize("status", [429, 432, 433])
+def test_web_search_quota_error_degrades_gracefully(monkeypatch, status):
     plagiarism._web_cache.clear()
-    monkeypatch.setattr("app.services.plagiarism.get_settings", lambda: _settings("brave-test-key-123"))
-    with patch("httpx.AsyncClient.get", new=AsyncMock(return_value=_brave_response([], status=429))):
+    monkeypatch.setattr("app.services.plagiarism.get_settings", lambda: _settings("tvly-test-key-123"))
+    with patch("httpx.AsyncClient.post", new=AsyncMock(return_value=_tavily_response([], status=status))):
         res = client.post(
             "/api/plagiarism",
             json={"text": ESSAY, "search_web": True, "references": [{"text": REFERENCE}]},
@@ -196,10 +200,10 @@ def test_web_search_quota_error_degrades_gracefully(monkeypatch):
 
 def test_web_results_are_cached(monkeypatch):
     plagiarism._web_cache.clear()
-    monkeypatch.setattr("app.services.plagiarism.get_settings", lambda: _settings("brave-test-key-123", max_queries=1))
+    monkeypatch.setattr("app.services.plagiarism.get_settings", lambda: _settings("tvly-test-key-123", max_queries=1))
     monkeypatch.setattr("app.main.is_web_search_enabled", lambda: True)
-    mock_get = AsyncMock(return_value=_brave_response([]))
-    with patch("httpx.AsyncClient.get", new=mock_get):
+    mock_post = AsyncMock(return_value=_tavily_response([]))
+    with patch("httpx.AsyncClient.post", new=mock_post):
         client.post("/api/plagiarism", json={"text": ESSAY, "search_web": True})
         client.post("/api/plagiarism", json={"text": ESSAY, "search_web": True})
-    assert mock_get.await_count == 1
+    assert mock_post.await_count == 1
