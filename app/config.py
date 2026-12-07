@@ -18,7 +18,7 @@ class Settings(BaseSettings):
     # The database can be shared by several websites: every event is stored in the shared
     # "usage_events" collection tagged with SITE_ID, and all stats are filtered by it.
     mongodb_uri: SecretStr = SecretStr("mongodb://localhost:27017")
-    mongodb_db_name: str = "site_analytics"
+    mongodb_db_name: str = "analytics"
     site_id: str = Field(default="humanizer", pattern=r"^[a-z0-9][a-z0-9_-]{0,39}$")
     admin_stats_token: SecretStr = SecretStr("")
     analytics_salt: SecretStr = SecretStr("")

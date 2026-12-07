@@ -169,7 +169,7 @@ write_backend_env() {
         set_env "$env" ANALYTICS_SALT "$(random_secret)"
         # Analytics stays off until you paste your MongoDB Atlas URI here.
         set_env "$env" MONGODB_URI ""
-        set_env "$env" MONGODB_DB_NAME "site_analytics"
+        set_env "$env" MONGODB_DB_NAME "analytics"
         set_env "$env" SITE_ID "$SITE_ID"
     else
         log "Keeping existing backend .env"
@@ -227,7 +227,7 @@ final_check() {
 Next steps:
   1. Optional API keys:  sudo nano $BACKEND_DIR/.env
        MONGODB_URI=mongodb+srv://...   (Atlas usage stats; this VPS's IP must be in Atlas Network Access)
-       MONGODB_DB_NAME=site_analytics  (same name on every website that shares the database)
+       MONGODB_DB_NAME=analytics  (same name on every website that shares the database)
        DEEPSEEK_API_KEY=...           (Smart AI rewrites)
        BRAVE_SEARCH_API_KEY=...       (web search in the plagiarism checker)
      then: sudo systemctl restart $SERVICE_NAME
