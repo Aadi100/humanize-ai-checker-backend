@@ -111,3 +111,4 @@ humanize_rate_limiter = SlidingWindowRateLimiter(max_requests=25, window_seconds
 visit_rate_limiter = SlidingWindowRateLimiter(max_requests=30, window_seconds=60)
 stats_rate_limiter = SlidingWindowRateLimiter(max_requests=20, window_seconds=60)
 plagiarism_rate_limiter = SlidingWindowRateLimiter(max_requests=10, window_seconds=60)
+contact_rate_limiter = SlidingWindowRateLimiter(max_requests=3, window_seconds=600)

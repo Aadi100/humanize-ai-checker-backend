@@ -1,3 +1,4 @@
+import re
 from typing import Literal
 from pydantic import BaseModel, Field, field_validator
 from app.security import sanitize_text_input
@@ -166,3 +167,44 @@ class PlagiarismResponse(BaseModel):
     web_search_used: bool
     web_queries: int
     warnings: list[str] = Field(default_factory=list)
+
+
+# --- Contact form ------------------------------------------------------------------
+
+_EMAIL_RE = r"^[^@\s<>]{1,64}@[^@\s<>]{1,190}\.[A-Za-z]{2,24}$"
+
+
+class ContactRequest(BaseModel):
+    name: str = Field(default="", max_length=100)
+    email: str = Field(default="", max_length=254, description="Optional, only needed for a reply.")
+    message: str = Field(..., min_length=10, max_length=5000)
+    # Honeypot: hidden from people, often filled in by spam bots. Non-empty = silently dropped.
+    website: str = Field(default="", max_length=200)
+
+    @field_validator("message")
+    @classmethod
+    def clean_message(cls, value: str) -> str:
+        cleaned = sanitize_text_input(value)
+        if len(cleaned) < 10:
+            raise ValueError("Please write at least 10 characters.")
+        return cleaned
+
+    @field_validator("name")
+    @classmethod
+    def clean_name(cls, value: str) -> str:
+        try:
+            return " ".join(sanitize_text_input(value).split())
+        except ValueError:
+            return ""
+
+    @field_validator("email")
+    @classmethod
+    def clean_email(cls, value: str) -> str:
+        cleaned = value.strip()
+        if cleaned and not re.match(_EMAIL_RE, cleaned):
+            raise ValueError("Enter a valid email address, or leave it empty.")
+        return cleaned.lower()
+
+
+class ContactResponse(BaseModel):
+    received: bool

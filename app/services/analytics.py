@@ -17,6 +17,8 @@ _EPHEMERAL_SALT = secrets.token_hex(32)
 _RECONNECT_BACKOFF_SECONDS = 30.0
 EVENTS_COLLECTION = "usage_events"  # shared by every site writing to this database
 META_COLLECTION = "app_meta"
+CONTACT_COLLECTION = "contact_messages"  # shared too; tagged with site
+CONTACT_RETENTION_SECONDS = 365 * 24 * 3600  # MongoDB deletes messages after 12 months
 
 
 def _hash_visitor(client_ip: str, now: datetime, salt: str | None = None) -> str:
@@ -39,6 +41,7 @@ class AnalyticsService:
         self._site = "humanizer"
         self._client: MongoClient | None = None
         self._collection = None
+        self._contacts = None
         self._salt: str | None = None
         self._next_retry_at = 0.0
 
@@ -69,16 +72,21 @@ class AnalyticsService:
             collection.create_index([("site", ASCENDING), ("created_at", ASCENDING)])
             collection.create_index([("site", ASCENDING), ("event_type", ASCENDING), ("created_at", ASCENDING)])
             collection.create_index([("site", ASCENDING), ("visitor_hash", ASCENDING), ("created_at", ASCENDING)])
+            contacts = db[CONTACT_COLLECTION]
+            contacts.create_index([("created_at", ASCENDING)], expireAfterSeconds=CONTACT_RETENTION_SECONDS)
+            contacts.create_index([("site", ASCENDING), ("created_at", ASCENDING)])
             if not settings.analytics_salt.get_secret_value().strip():
                 self._salt = self._load_or_create_salt(db)
             self._client = client
             self._collection = collection
+            self._contacts = contacts
         except PyMongoError:
             # Keep app functional even if MongoDB is stopped; don't retry on every request.
             if client is not None:
                 client.close()
             self._client = None
             self._collection = None
+            self._contacts = None
             self._next_retry_at = time.monotonic() + _RECONNECT_BACKOFF_SECONDS
 
     def _close_sync(self) -> None:
@@ -86,6 +94,7 @@ class AnalyticsService:
             self._client.close()
             self._client = None
             self._collection = None
+            self._contacts = None
 
     def _ensure_collection_sync(self):
         if self._collection is None and time.monotonic() >= self._next_retry_at:
@@ -232,6 +241,27 @@ class AnalyticsService:
             avg_score_reduction=avg_reduction,
             daily_series=daily_series,
         )
+
+    def _save_contact_sync(self, name: str, email: str, message: str) -> bool:
+        if self._ensure_collection_sync() is None or self._contacts is None:
+            return False
+        try:
+            self._contacts.insert_one(
+                {
+                    "site": self._site,
+                    "name": name,
+                    "email": email,
+                    "message": message,
+                    "created_at": datetime.now(timezone.utc),
+                }
+            )
+            return True
+        except PyMongoError:
+            return False
+
+    async def save_contact_message(self, name: str, email: str, message: str) -> bool:
+        """Store a contact-form message (no IP address) so the site owner can read it in MongoDB."""
+        return await run_in_threadpool(self._save_contact_sync, name, email, message)
 
     async def connect(self) -> None:
         await run_in_threadpool(self._connect_sync)

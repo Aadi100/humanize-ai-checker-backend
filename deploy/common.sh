@@ -107,6 +107,12 @@ install_backend_deps() {
 # until the new build has fully succeeded.
 build_and_publish_frontend() {
     log "Building frontend for https://$DOMAIN"
+    # frontend/.env holds your own settings (owner name, contact email, AdSense ID) and is never
+    # overwritten; .env.production.local pins the site URL to this server's domain.
+    if [ ! -f "$FRONTEND_DIR/.env" ] && [ -f "$FRONTEND_DIR/.env.example" ]; then
+        grep -v '^VITE_SITE_URL=' "$FRONTEND_DIR/.env.example" > "$FRONTEND_DIR/.env"
+        chown "$APP_USER:$APP_USER" "$FRONTEND_DIR/.env"
+    fi
     printf 'VITE_SITE_URL=https://%s\n' "$DOMAIN" > "$FRONTEND_DIR/.env.production.local"
     chown "$APP_USER:$APP_USER" "$FRONTEND_DIR/.env.production.local"
     as_app bash -c "cd '$FRONTEND_DIR' && npm ci --no-audit --no-fund --loglevel=error && npm run build"

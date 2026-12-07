@@ -7,6 +7,7 @@ from app import security
 def isolate_analytics_from_live_db(monkeypatch):
     """Prevent unit tests from writing synthetic events to the live MongoDB database."""
     monkeypatch.setattr("app.main.analytics_service.record_event", AsyncMock(return_value=True))
+    monkeypatch.setattr("app.main.analytics_service.save_contact_message", AsyncMock(return_value=True))
 
 
 @pytest.fixture(autouse=True)
@@ -18,5 +19,6 @@ def reset_rate_limiters():
         security.visit_rate_limiter,
         security.stats_rate_limiter,
         security.plagiarism_rate_limiter,
+        security.contact_rate_limiter,
     ):
         limiter._hits.clear()

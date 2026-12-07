@@ -9,6 +9,8 @@ from app.schemas import (
     CapabilitiesResponse,
     CheckRequest,
     CheckResponse,
+    ContactRequest,
+    ContactResponse,
     HumanizeRequest,
     HumanizeResponse,
     PlagiarismRequest,
@@ -18,6 +20,7 @@ from app.schemas import (
 )
 from app.security import (
     check_rate_limiter,
+    contact_rate_limiter,
     get_client_ip,
     humanize_rate_limiter,
     plagiarism_rate_limiter,
@@ -94,6 +97,20 @@ def get_capabilities() -> CapabilitiesResponse:
         local=is_ml_installed(),
         web_search=is_web_search_enabled(),
     )
+
+
+@app.post("/api/contact", response_model=ContactResponse, dependencies=[Depends(contact_rate_limiter.check)])
+async def contact(payload: ContactRequest) -> ContactResponse:
+    if payload.website:
+        # Honeypot filled in: almost certainly a bot. Pretend success so it doesn't retry.
+        return ContactResponse(received=True)
+    saved = await analytics_service.save_contact_message(payload.name, payload.email, payload.message)
+    if not saved:
+        raise HTTPException(
+            status_code=503,
+            detail="The contact form is temporarily unavailable. Please try again later.",
+        )
+    return ContactResponse(received=True)
 
 
 @app.post("/api/visit", response_model=VisitResponse, dependencies=[Depends(visit_rate_limiter.check)])
