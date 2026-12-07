@@ -47,7 +47,23 @@ python -m pytest
 ```
 
 ## Production Deployment
-Serve the built frontend and proxy `/api` to uvicorn with a reverse proxy. See [`deploy/nginx.conf.example`](deploy/nginx.conf.example).
+The `deploy/` folder installs the app on an Ubuntu/Debian VPS that already runs nginx. It can share the server with other apps: it has its own user, folders, service, nginx site and localhost port, and it never edits other sites or upgrades shared packages.
+
+```bash
+sudo git clone https://github.com/Aadi100/humanize-ai-checker-backend.git /opt/humanizer/backend
+sudo bash /opt/humanizer/backend/deploy/setup_vps.sh --domain tools.example.com   # first install
+sudo bash /opt/humanizer/backend/deploy/update.sh                                 # every update
+```
+
+| File | Purpose |
+|---|---|
+| `setup_vps.sh` | First install: checks for port and domain clashes, creates the `humanizer` user, sets up the venv, builds the frontend, gets a Let's Encrypt certificate and adds the nginx site. Safe to re-run. |
+| `update.sh` | Pulls both repos, rebuilds, restarts the API and re-applies the templates. The live site keeps working if the build fails. |
+| `common.sh` | Shared helpers. |
+| `humanizer-api.service` | systemd template for uvicorn on `127.0.0.1:8010`, with a 1 GB memory cap. |
+| `nginx.conf` | nginx site template. Every change is tested with `nginx -t` and rolled back if it fails. |
+
+API keys (`MONGODB_URI`, `DEEPSEEK_API_KEY`, `BRAVE_SEARCH_API_KEY`) go in `/opt/humanizer/backend/.env`. After editing it, run `sudo systemctl restart humanizer-api`.
 
 * Set `TRUSTED_PROXY_COUNT` to the number of proxies in front of the API: 1 for nginx alone, 2 for Cloudflare plus nginx. Rate limits and visitor counts then use the real client IP from `X-Forwarded-For`. Leave it at `0` when the API is reached directly, so clients can't spoof their IP.
 * Set `CORS_ORIGINS` to your public origin.

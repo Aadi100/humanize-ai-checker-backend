@@ -1,0 +1,32 @@
+# Template: deploy/setup_vps.sh and deploy/update.sh fill in the __PLACEHOLDERS__ and install it
+# as /etc/systemd/system/humanizer-api.service. Edit this file in the repo, not the installed copy.
+[Unit]
+Description=Humanizer AI Checker API (FastAPI)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=__APP_USER__
+Group=__APP_USER__
+# The app reads __BACKEND_DIR__/.env itself (pydantic-settings), relative to this directory.
+WorkingDirectory=__BACKEND_DIR__
+# Bound to localhost only: nginx is the only way in.
+ExecStart=__BACKEND_DIR__/.venv/bin/uvicorn app.main:app --host 127.0.0.1 --port __API_PORT__ --workers 2 --no-server-header
+Restart=always
+RestartSec=3
+
+# Share the VPS politely with the other apps: cap memory so a runaway request can't starve them.
+# Raise this to 4G if you install requirements-ml.txt (Offline AI / Deep Scan).
+MemoryMax=1G
+Nice=5
+
+# Hardening
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=full
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+
+[Install]
+WantedBy=multi-user.target
