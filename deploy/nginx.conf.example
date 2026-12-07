@@ -1,16 +1,41 @@
-# Production reverse proxy: serves the built React app and proxies /api to FastAPI.
+# Production reverse proxy: serves the prerendered React app and proxies /api to FastAPI.
 #
-# 1. cd frontend && npm ci && npm run build   -> copy frontend/dist to /var/www/humanizer
+# 1. Frontend: set VITE_SITE_URL=https://example.com in frontend/.env, then
+#      npm ci && npm run build      -> copy frontend/dist to /var/www/humanizer
+#    The build emits index.html, plagiarism-checker.html, privacy.html, 404.html,
+#    sitemap.xml and robots.txt.
 # 2. Run the API bound to localhost only:
 #      uvicorn app.main:app --host 127.0.0.1 --port 8000 --workers 2
 # 3. In backend/.env set TRUSTED_PROXY_COUNT=1 (nginx is one proxy hop).
 #    If Cloudflare sits in front of nginx as well, use 2.
 # 4. Set CORS_ORIGINS to your public origin, e.g. https://example.com
+# 5. Get certificates (e.g. certbot --nginx) and replace example.com everywhere.
 
+# Send every http:// and www. request to the one canonical origin in a single hop.
 server {
     listen 80;
+    listen [::]:80;
+    server_name example.com www.example.com;
+    return 301 https://example.com$request_uri;
+}
+
+server {
+    listen 443 ssl;
+    listen [::]:443 ssl;
+    http2 on;
+    server_name www.example.com;
+    # ssl_certificate     /etc/letsencrypt/live/example.com/fullchain.pem;
+    # ssl_certificate_key /etc/letsencrypt/live/example.com/privkey.pem;
+    return 301 https://example.com$request_uri;
+}
+
+server {
+    listen 443 ssl;
+    listen [::]:443 ssl;
+    http2 on;
     server_name example.com;
-    # Redirect to HTTPS once certificates are set up (e.g. certbot --nginx).
+    # ssl_certificate     /etc/letsencrypt/live/example.com/fullchain.pem;
+    # ssl_certificate_key /etc/letsencrypt/live/example.com/privkey.pem;
 
     root /var/www/humanizer;
     index index.html;
@@ -18,8 +43,25 @@ server {
     # Essays (15k chars) + up to 3 reference texts (100k chars each) fit well under 1 MB.
     client_max_body_size 1m;
 
+    gzip on;
+    gzip_comp_level 5;
+    gzip_min_length 512;
+    gzip_types text/css application/javascript text/javascript application/json application/xml
+               application/manifest+json image/svg+xml text/plain;
+
+    add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
     add_header X-Content-Type-Options "nosniff" always;
+    add_header X-Frame-Options "DENY" always;
     add_header Referrer-Policy "strict-origin-when-cross-origin" always;
+    add_header Permissions-Policy "camera=(), microphone=(), geolocation=()" always;
+    # Mirrors the <meta> CSP in index.html. If you enable Cloudflare/Umami analytics, add their
+    # script/connect origins here too.
+    add_header Content-Security-Policy "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'" always;
+
+    error_page 404 /404.html;
+    location = /404.html {
+        internal;
+    }
 
     location /api/ {
         proxy_pass http://127.0.0.1:8000;
@@ -33,13 +75,37 @@ server {
         proxy_read_timeout 90s;
     }
 
+    # Hashed build assets never change: cache for a year.
     location /assets/ {
         expires 1y;
-        add_header Cache-Control "public, immutable";
+        add_header Cache-Control "public, immutable" always;
+        add_header X-Content-Type-Options "nosniff" always;
         try_files $uri =404;
     }
 
+    # One URL per page: /index.html and /page.html -> clean URL; strip trailing slashes.
+    location = /index.html {
+        return 301 /;
+    }
+    location ~ ^/(.+)\.html$ {
+        return 301 /$1;
+    }
+    location ~ ^/(.+)/$ {
+        return 301 /$1;
+    }
+
+    location ~* \.(?:png|svg|ico|webmanifest)$ {
+        expires 7d;
+        add_header Cache-Control "public" always;
+        try_files $uri =404;
+    }
+
+    location = / {
+        try_files /index.html =404;
+    }
+
+    # Clean URLs: /plagiarism-checker -> plagiarism-checker.html; anything else is a real 404.
     location / {
-        try_files $uri /index.html;
+        try_files $uri $uri.html =404;
     }
 }
