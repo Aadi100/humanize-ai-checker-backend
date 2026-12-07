@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Deploy the latest code from GitHub. Run on every update:
 #
-#   sudo bash /opt/humanizer/backend/deploy/update.sh
+#   sudo bash ~/humanizer/backend/deploy/update.sh
 #
 # Pulls both repos, updates dependencies, rebuilds the site (the live site keeps serving until
 # the new build succeeds), restarts the API and re-applies the nginx/systemd templates.

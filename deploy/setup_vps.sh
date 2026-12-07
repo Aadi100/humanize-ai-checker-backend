@@ -1,8 +1,11 @@
 #!/usr/bin/env bash
 # First-time install of Humanizer AI Checker on a VPS that may already run other apps.
 #
-#   sudo git clone https://github.com/Aadi100/humanize-ai-checker-backend.git /opt/humanizer/backend
-#   sudo bash /opt/humanizer/backend/deploy/setup_vps.sh --domain tools.example.com
+#   mkdir -p ~/humanizer && git clone https://github.com/Aadi100/humanize-ai-checker-backend.git ~/humanizer/backend
+#   sudo bash ~/humanizer/backend/deploy/setup_vps.sh --domain tools.example.com
+#
+# The folder holding backend/ (here ~/humanizer) is the app folder: the frontend is cloned
+# next to it and the API runs as that folder's owner.
 #
 # Options:
 #   --domain NAME    public domain or subdomain for this app (required; DNS must point here)
@@ -35,7 +38,7 @@ main() {
             --port) API_PORT="${2:-}"; shift 2 ;;
             --email) EMAIL="${2:-}"; shift 2 ;;
             --site-id) SITE_ID="${2:-}"; shift 2 ;;
-            -h|--help) sed -n '2,17p' "$0"; exit 0 ;;
+            -h|--help) sed -n '2,20p' "$0"; exit 0 ;;
             *) die "Unknown option: $1 (see --help)" ;;
         esac
     done
@@ -47,8 +50,15 @@ main() {
     [[ "$API_PORT" =~ ^[0-9]+$ ]] && [ "$API_PORT" -ge 1024 ] && [ "$API_PORT" -le 65535 ] \
         || die "--port must be a number between 1024 and 65535"
     [[ "$SITE_ID" =~ ^[a-z0-9][a-z0-9_-]{0,39}$ ]] || die "--site-id must be lowercase letters, digits, - or _"
-    [ "$script_dir" = "$BACKEND_DIR/deploy" ] \
-        || die "Clone the backend repo to $BACKEND_DIR first and run this script from there."
+    [ "$(basename "$BACKEND_DIR")" = "backend" ] \
+        || die "Clone the backend repo into a folder named backend, e.g. ~/humanizer/backend"
+    local user_home
+    user_home="$(getent passwd "$APP_USER" | cut -d: -f6 || true)"
+    case "$APP_DIR" in
+        /|/home|/opt|/root|/srv|/var|/usr|"$user_home")
+            die "Put the code in its own folder, e.g. ~/humanizer/backend (not directly in $APP_DIR)." ;;
+    esac
+    log "App folder: $APP_DIR (runs as user $APP_USER)"
 
     preflight
     install_packages
@@ -117,7 +127,7 @@ install_packages() {
 }
 
 create_app_user() {
-    if ! id "$APP_USER" >/dev/null 2>&1; then
+    if [ "$APP_USER" = "humanizer" ] && ! id "$APP_USER" >/dev/null 2>&1; then
         log "Creating system user $APP_USER"
         useradd --system --home-dir "$APP_DIR" --shell /usr/sbin/nologin "$APP_USER"
     fi

@@ -24,7 +24,8 @@ Nice=5
 NoNewPrivileges=yes
 PrivateTmp=yes
 ProtectSystem=full
-ProtectHome=yes
+# read-only when the app lives under /home (it only needs to read its code there), otherwise yes
+ProtectHome=__PROTECT_HOME__
 ProtectKernelTunables=yes
 ProtectControlGroups=yes
 

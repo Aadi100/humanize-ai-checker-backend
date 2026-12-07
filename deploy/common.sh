@@ -1,15 +1,19 @@
 # Shared helpers for setup_vps.sh and update.sh. Not meant to be run on its own.
 #
 # Everything this app owns is namespaced so it can live beside other apps on the same VPS:
-#   code + venv   /opt/humanizer          (system user "humanizer")
+#   code + venv   the folder holding backend/ and frontend/, e.g. /home/ubuntu/humanizer
+#                 (runs as that folder's owner; a root-owned folder gets a "humanizer" user)
 #   static site   /var/www/humanizer
 #   API service   humanizer-api.service   (127.0.0.1:<port>, never public)
 #   nginx site    one file named "humanizer", only for this app's domain
 # Nothing shared (other nginx sites, system Node.js, firewall, MongoDB) is modified.
 
-APP_USER="humanizer"
-APP_DIR="/opt/humanizer"
-BACKEND_DIR="$APP_DIR/backend"
+# Paths come from where the backend repo was cloned: <APP_DIR>/backend/deploy/common.sh
+DEPLOY_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+BACKEND_DIR="$(dirname "$DEPLOY_DIR")"
+APP_DIR="$(dirname "$BACKEND_DIR")"
+APP_USER="$(stat -c %U "$APP_DIR")"
+if [ "$APP_USER" = "root" ]; then APP_USER="humanizer"; fi
 FRONTEND_DIR="$APP_DIR/frontend"
 WEB_ROOT="/var/www/humanizer"
 ACME_ROOT="/var/www/letsencrypt"
@@ -45,7 +49,7 @@ nginx_site_paths() {
 }
 
 # Pick the Node.js used for the frontend build. Prefer the system one if it is new enough;
-# otherwise use a private copy under /opt/humanizer so the system Node.js (which other apps
+# otherwise use a private copy inside the app folder so the system Node.js (which other apps
 # may depend on) is never upgraded or replaced.
 select_node() {
     local major=0
@@ -124,7 +128,10 @@ build_and_publish_frontend() {
 
 install_service() {
     log "Installing $SERVICE_NAME.service (127.0.0.1:$API_PORT)"
+    local protect_home="yes"
+    case "$APP_DIR" in /home/*|/root/*) protect_home="read-only" ;; esac
     sed -e "s|__API_PORT__|$API_PORT|g" \
+        -e "s|__PROTECT_HOME__|$protect_home|g" \
         -e "s|__APP_USER__|$APP_USER|g" \
         -e "s|__BACKEND_DIR__|$BACKEND_DIR|g" \
         "$BACKEND_DIR/deploy/humanizer-api.service" > "/etc/systemd/system/$SERVICE_NAME.service"
