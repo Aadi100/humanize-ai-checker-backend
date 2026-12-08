@@ -8,37 +8,58 @@ from app.config import get_settings
 from app.schemas import CheckResponse, MetricsBreakdown, SentenceAnalysis
 from app.services.ml_runtime import is_ml_installed, load_hf_detector
 
-# High-signal AI cliché words and phrases commonly overrepresented in LLM outputs
+# Phrases strongly over-represented in chatbot output. Each hit is solid evidence on its own.
 AI_CLICHES: tuple[str, ...] = (
-    "delve",
-    "delve into",
-    "tapestry",
-    "testament",
-    "multifaceted",
-    "underscore",
-    "underscores",
-    "paramount",
-    "in conclusion",
-    "furthermore",
-    "moreover",
-    "additionally",
-    "consequently",
-    "in today's fast-paced world",
-    "it is important to note",
-    "it's important to note",
-    "plays a crucial role",
-    "pivotal role",
-    "game-changer",
-    "seamlessly",
-    "comprehensive",
-    "utilize",
-    "leverage",
-    "foster",
-    "navigate the complexities",
-    "ever-evolving landscape",
-    "nuanced",
-    "elevate",
-    "unlock the potential",
+    # classic LLM vocabulary
+    "delve", "delve into", "tapestry", "testament", "multifaceted", "underscore", "underscores",
+    "paramount", "in conclusion", "furthermore", "moreover", "in today's fast-paced world",
+    "it is important to note", "it's important to note", "it is worth noting", "it's worth noting",
+    "plays a crucial role", "plays a vital role", "plays a pivotal role", "pivotal role", "game-changer",
+    "navigate the complexities", "ever-evolving landscape", "ever-changing landscape", "nuanced",
+    "unlock the potential", "in the realm of", "a myriad of", "a plethora of", "embark on",
+    "in an era of", "at the forefront of", "a rich tapestry", "stands as a", "serves as a testament",
+    "a beacon of", "harness the power", "cutting-edge", "deep dive", "dive into", "key takeaways",
+    "for generations to come", "a better future", "a fundamental shift", "a unique set of challenges",
+    "one of the most significant", "has never been easier", "take it to the next level",
+    "to the next level", "the key is", "in summary", "to sum up", "a testament to",
+    # email / letter boilerplate
+    "i hope this email finds you well", "i hope this message finds you well", "i wanted to reach out",
+    "at your earliest convenience", "thank you for your time and consideration",
+    "please don't hesitate to", "please do not hesitate to", "i look forward to hearing from you",
+    # marketing boilerplate
+    "whether you're a", "whether you are a", "experience the difference", "designed to help you",
+    "achieve your goals", "stay organized", "intuitive interface", "powerful features",
+    "adapts to your unique needs",
+    # resume / cover-letter boilerplate
+    "results-driven", "proven track record", "cross-functional", "detail-oriented", "adept at",
+    "passionate about", "strong communication skills", "spearheaded", "fostering a culture",
+    "drive business growth", "highly motivated", "self-starter", "team player",
+    "excellent problem-solving", "dynamic professional", "demonstrated ability", "continuous learning",
+    "i am writing to express", "express my strong interest", "strong interest in", "i am confident in my ability",
+    "confident in my ability to", "excited about the opportunity", "bring my skills", "contribute to your team",
+    "a passion for", "shares my passion", "thrilled to", "excited to share", "new chapter", "incredible journey",
+    "grateful for the", "along the way", "looking forward to the", "challenges and opportunities",
+    # explainer / summary boilerplate
+    "it may be helpful to", "consult a healthcare professional", "thought-provoking", "explores themes of",
+    "vivid descriptions", "complex characters", "marked a shift", "major economic and social",
+    "offers greater flexibility", "it is essential to", "it's essential to", "when choosing a",
+    "factors such as", "a wide range of", "a variety of", "both physical and mental",
+)
+
+# Words that chatbots overuse but people also use. Weak evidence; only adds up in bulk.
+AI_WEAK_MARKERS: tuple[str, ...] = (
+    "additionally", "consequently", "comprehensive", "utilize", "leverage", "leveraging", "foster",
+    "fostering", "elevate", "seamless", "seamlessly", "robust", "streamline", "enhance", "enhancing",
+    "ensure", "ensuring", "crucial", "vital", "essential", "significant", "significantly", "innovative",
+    "transformative", "transform", "transformed", "empower", "dynamic", "optimize", "optimized",
+    "landscape", "realm", "journey", "holistic", "synergy", "intricate", "meticulous", "invaluable",
+    "profound", "well-being", "best practices", "high-quality", "stakeholders", "key milestones",
+    "valuable", "various", "intentional", "unique", "impactful", "actionable", "scalable",
+    # generic filler that chatbots use to sound balanced and helpful
+    "the right approach", "with the right", "new challenges", "is important", "are important",
+    "more productive", "work faster", "work together", "it appears that", "would appreciate",
+    "the opportunity to", "works best for you", "please let me know", "clear rules", "daily life",
+    "daily routines", "in real time", "make a difference",
 )
 
 ROBOTIC_STARTERS: tuple[str, ...] = (
@@ -51,6 +72,27 @@ ROBOTIC_STARTERS: tuple[str, ...] = (
     "importantly",
     "ultimately",
     "notably",
+    "however",
+    "therefore",
+    "by ",
+    "with ",
+    "this ",
+    "these ",
+)
+
+# "a, b, and c" lists: chatbots reach for groups of three far more often than people do.
+_TRICOLON_RE = re.compile(r"\b[\w'-]+(?: [\w'-]+){0,3}, [\w'-]+(?: [\w'-]+){0,3},? (?:and|or) [\w'-]+", re.IGNORECASE)
+# Trailing participle clause: ", ensuring smooth delivery" / ", resulting in faster pages".
+_TRAILING_ING_RE = re.compile(r",\s+(?:ensuring|resulting in|allowing|enabling|making|fostering|highlighting|providing|leading to|creating|helping)\b", re.IGNORECASE)
+# "isn't just X — it's Y" / "not just X, but Y"
+_NOT_JUST_RE = re.compile(r"\b(?:isn't|is not|aren't|are not|not) (?:just|only|merely)\b.{1,120}?(?:\bit's\b|\bbut\b|—|;)", re.IGNORECASE)
+_CONTRACTION_RE = re.compile(r"\b\w+'(?:t|s|re|ve|ll|d|m)\b", re.IGNORECASE)
+_FIRST_PERSON_RE = re.compile(r"\b(?:i|i'm|i've|i'd|i'll|me|my|mine)\b", re.IGNORECASE)
+_DIGIT_RE = re.compile(r"\d")
+_INFORMAL_RE = re.compile(
+    r"\b(?:so|anyway|kinda|sorta|gonna|wanna|lol|yeah|nope|okay|ok|pretty much|sure|cheers|quick one|"
+    r"turns out|honestly|basically|stuff|thing is)\b",
+    re.IGNORECASE,
 )
 
 _ABBREVIATIONS = r"(?<!Dr)(?<!Mr)(?<!Mrs)(?<!Ms)(?<!Prof)(?<!e\.g)(?<!i\.e)(?<!vs)(?<!etc)"
@@ -79,14 +121,31 @@ def _extract_words(text: str) -> list[str]:
     return [w.lower() for w in _WORD_RE.findall(text)]
 
 
+def _find_phrases(text: str, phrases: tuple[str, ...]) -> list[str]:
+    lowered = text.lower().replace("’", "'")
+    matches = [p for p in phrases if re.search(rf"(?<![\w-]){re.escape(p)}(?![\w-])", lowered)]
+    # Drop a phrase when a longer matched phrase already contains it ("delve" inside "delve into").
+    return [m for m in dict.fromkeys(matches) if not any(m != o and m in o for o in matches)]
+
+
 def _find_cliches(text: str) -> list[str]:
-    lowered = text.lower()
-    matches: list[str] = []
-    for phrase in AI_CLICHES:
-        pattern = rf"\b{re.escape(phrase)}\b"
-        if re.search(pattern, lowered):
-            matches.append(phrase)
-    return list(dict.fromkeys(matches))
+    return _find_phrases(text, AI_CLICHES)
+
+
+def _human_signals(sentence: str) -> list[str]:
+    """Traits that are much more common in human writing than in chatbot output."""
+    signals: list[str] = []
+    if _FIRST_PERSON_RE.search(sentence):
+        signals.append("first person")
+    if sentence.rstrip().endswith(("?", "!")):
+        signals.append("question/exclamation")
+    if len(_DIGIT_RE.findall(sentence)) >= 1:
+        signals.append("specific numbers")
+    if _INFORMAL_RE.search(sentence):
+        signals.append("informal wording")
+    if "(" in sentence or '"' in sentence or "`" in sentence:
+        signals.append("quotes or asides")
+    return signals
 
 
 def _score_sentence(
@@ -96,38 +155,58 @@ def _score_sentence(
     sentence_count: int,
     repeated_starter: bool,
 ) -> SentenceAnalysis:
-    score = 22.0
+    score = 30.0
     reasons: list[str] = []
 
     cliches = _find_cliches(sentence)
     if cliches:
-        cliche_boost = min(45.0, 18.0 * len(cliches))
-        score += cliche_boost
+        score += min(48.0, 20.0 * len(cliches))
         reasons.append(f"AI phrasing: {', '.join(repr(c) for c in cliches[:3])}")
 
+    weak = [w for w in _find_phrases(sentence, AI_WEAK_MARKERS) if w not in cliches]
+    if weak:
+        score += min(24.0, 8.0 * len(weak))
+        reasons.append(f"Overused AI vocabulary: {', '.join(repr(w) for w in weak[:3])}")
+
     lowered = sentence.lower().lstrip("\"'(")
-    if any(lowered.startswith(starter + ",") or lowered.startswith(starter + " ") for starter in ROBOTIC_STARTERS):
-        score += 14.0
+    if any(lowered.startswith(st if st.endswith(" ") else st + ",") or lowered.startswith(st + " ") for st in ROBOTIC_STARTERS[:10]):
+        score += 12.0
         reasons.append("Formal AI transition starter")
 
-    if _NOT_ONLY_RE.search(sentence):
+    if _NOT_ONLY_RE.search(sentence) or _NOT_JUST_RE.search(sentence):
         score += 16.0
-        reasons.append("Symmetric 'not only ... but also' pattern")
+        reasons.append("'Not just X, but Y' contrast pattern")
+
+    if _TRICOLON_RE.search(sentence):
+        score += 10.0
+        reasons.append("List of three, a favourite AI rhythm")
+
+    if _TRAILING_ING_RE.search(sentence):
+        score += 12.0
+        reasons.append("Trailing '-ing' clause (', ensuring…', ', resulting in…')")
+
+    if "—" in sentence:
+        score += 8.0
+        reasons.append("Em dash, heavily used by chatbots")
 
     if repeated_starter:
-        score += 12.0
+        score += 10.0
         reasons.append("Repetitive sentence opening")
 
     if sentence_count >= 3 and avg_len > 0:
         rel_diff = abs(word_count - avg_len) / avg_len
-        if rel_diff <= 0.18 and 12 <= word_count <= 28:
-            score += 15.0
+        if rel_diff <= 0.25 and 8 <= word_count <= 40:
+            score += 12.0
             reasons.append("Uniform sentence length matching AI rhythm")
-        elif word_count <= 7 or rel_diff >= 0.45:
-            score -= 10.0
+        elif word_count <= 5 or rel_diff >= 0.6:
+            score -= 12.0
 
-    if re.search(r"\b(don't|can't|won't|it's|that's|i'm|we're|you're|they're|isn't|aren't|doesn't)\b", lowered):
-        score -= 8.0
+    human = _human_signals(sentence)
+    if human:
+        # "I hope this email finds you well" is first person but still boilerplate.
+        score -= min(34.0, 12.0 * len(human)) * (0.35 if cliches else 1.0)
+    if _CONTRACTION_RE.search(lowered) and not cliches:
+        score -= 6.0
 
     clamped = round(max(2.0, min(98.0, score)), 1)
     if not reasons and clamped >= 45.0:
@@ -226,12 +305,21 @@ def analyze_text(text: str, use_ml_detector: bool = False) -> CheckResponse:
 
     avg_sentence_ai = sum(s.ai_score for s in sentence_analyses) / len(sentence_analyses)
 
-    uniformity_penalty = max(0.0, (55.0 - burstiness) * 0.45) if sentence_count >= 3 else 0.0
-    cliche_density_bonus = min(22.0, (cliche_count / max(1.0, word_count / 60.0)) * 7.5)
+    # Document-level evidence: AI text is evenly paced, marker-dense and lacks a personal voice.
+    uniformity = max(0.0, (50.0 - burstiness) * 0.5) if sentence_count >= 4 else 0.0
+    weak_hits = len(_find_phrases(cleaned, AI_WEAK_MARKERS))
+    per_100_words = 100.0 / max(30.0, word_count)
+    marker_density = min(24.0, (cliche_count * 7.0 + weak_hits * 2.5) * per_100_words * 1.6)
     repetition_bonus = min(10.0, repeated_count * 4.0)
+    human_sentences = sum(1 for s in sentences if _human_signals(s) and not _find_cliches(s))
+    human_ratio = human_sentences / len(sentences) if sentences else 0.0
+    voice_penalty = 28.0 * human_ratio if sentence_count >= 2 else 12.0 * human_ratio
 
     heuristic_score = round(
-        max(3.0, min(98.0, avg_sentence_ai * 0.72 + uniformity_penalty + cliche_density_bonus + repetition_bonus)),
+        max(
+            3.0,
+            min(98.0, avg_sentence_ai * 0.8 + uniformity + marker_density + repetition_bonus - voice_penalty),
+        ),
         1,
     )
 
