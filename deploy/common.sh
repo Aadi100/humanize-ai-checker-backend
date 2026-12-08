@@ -141,7 +141,8 @@ install_backend_deps() {
     log "Downloading the AI detector model into $HF_CACHE_DIR (first time: about 1.8 GB)"
     mkdir -p "$HF_CACHE_DIR"
     chown "$APP_USER:$APP_USER" "$HF_CACHE_DIR"
-    as_app bash -c "cd '$BACKEND_DIR' && HF_HOME='$HF_CACHE_DIR' .venv/bin/python deploy/fetch_model.py"         || die "Could not download the AI detector model (see above). Check HF_DETECTOR_MODEL in $BACKEND_DIR/.env and the network."
+    as_app bash -c "cd '$BACKEND_DIR' && HF_HOME='$HF_CACHE_DIR' .venv/bin/python deploy/fetch_model.py" \
+        || die "Could not download the AI detector model (see above). Check HF_DETECTOR_MODEL in $BACKEND_DIR/.env and the network."
 }
 
 # Build the prerendered site, then swap it into place. The live site keeps being served
@@ -181,7 +182,11 @@ install_service() {
         -e "s|__PROTECT_HOME__|$protect_home|g" \
         -e "s|__APP_USER__|$APP_USER|g" \
         -e "s|__BACKEND_DIR__|$BACKEND_DIR|g" \
+        -e "s|__HF_CACHE_DIR__|$HF_CACHE_DIR|g" \
         "$BACKEND_DIR/deploy/humanizer-api.service" > "/etc/systemd/system/$SERVICE_NAME.service"
+    local unfilled
+    unfilled="$(grep -v '^#' "/etc/systemd/system/$SERVICE_NAME.service" | grep -o '__[A-Z_]*__' | sort -u | tr '\n' ' ' || true)"
+    [ -z "$unfilled" ] || die "Unfilled placeholder in $SERVICE_NAME.service: $unfilled"
     systemctl daemon-reload
     systemctl enable --quiet "$SERVICE_NAME"
 }
