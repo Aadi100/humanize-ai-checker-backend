@@ -20,6 +20,7 @@ ACME_ROOT="/var/www/letsencrypt"
 STATE_FILE="$APP_DIR/deploy.env"
 SERVICE_NAME="humanizer-api"
 PRIVATE_NODE_DIR="$APP_DIR/.node"
+HF_CACHE_DIR="$APP_DIR/.hf-cache"   # AI detector model files (about 1.8 GB)
 NODE_MIN_MAJOR=20
 NODE_PRIVATE_VERSION="v22.12.0"
 NODE_BIN_DIR="/usr/bin"   # replaced by select_node
@@ -92,6 +93,40 @@ server_names() {
     if [ "$WITH_WWW" = "1" ]; then echo "$DOMAIN www.$DOMAIN"; else echo "$DOMAIN"; fi
 }
 
+# The AI detector model needs about 3 GB of RAM while running and about 3 GB of disk.
+# Only warns: the decision to go ahead is yours, other apps on this server share that RAM.
+check_resources() {
+    local mem_mb swap_mb avail_mb disk_mb
+    mem_mb="$(awk '/^MemTotal:/ {print int($2/1024)}' /proc/meminfo)"
+    swap_mb="$(awk '/^SwapTotal:/ {print int($2/1024)}' /proc/meminfo)"
+    avail_mb="$(awk '/^MemAvailable:/ {print int($2/1024)}' /proc/meminfo)"
+    disk_mb="$(df -Pm "$APP_DIR" | awk 'NR==2 {print $4}')"
+    log "Server resources: ${mem_mb} MB RAM (${avail_mb} MB available), ${swap_mb} MB swap, ${disk_mb} MB free disk"
+    if [ "$mem_mb" -lt 3500 ]; then
+        warn "This server has less than 3.5 GB of RAM. The AI detector model needs about 3 GB; it may be slow or be stopped by its memory limit."
+    elif [ "$avail_mb" -lt 2500 ]; then
+        warn "Only ${avail_mb} MB of RAM is free right now. The AI detector needs about 3 GB; the other apps on this server may be squeezed."
+    fi
+    if [ "$disk_mb" -lt 4000 ]; then
+        warn "Less than 4 GB of free disk. PyTorch and the detector model need about 3 GB."
+    fi
+}
+
+# Bring an older backend .env up to date without touching your keys: the old default detector
+# (roberta-base-openai-detector, GPT-2 era) is replaced by the current model; unused keys go.
+migrate_backend_env() {
+    local env="$BACKEND_DIR/.env"
+    [ -f "$env" ] || return 0
+    if grep -qE '^HF_DETECTOR_MODEL=(roberta-base-openai-detector)?[[:space:]]*$' "$env"; then
+        log "Updating HF_DETECTOR_MODEL in $env to desklib/ai-text-detector-v1.01"
+        sed -i 's|^HF_DETECTOR_MODEL=.*|HF_DETECTOR_MODEL=desklib/ai-text-detector-v1.01|' "$env"
+    fi
+    sed -i '/^HF_HUMANIZER_MODEL=/d' "$env"
+    if ! grep -qE '^DEEPSEEK_API_KEY=.+' "$env"; then
+        warn "DEEPSEEK_API_KEY is empty in $env: the humanizer stays off until you add it."
+    fi
+}
+
 # Python venv + dependencies (isolated from the system Python and other apps' venvs).
 install_backend_deps() {
     if [ ! -x "$BACKEND_DIR/.venv/bin/python" ]; then
@@ -100,7 +135,13 @@ install_backend_deps() {
     fi
     log "Installing backend dependencies"
     as_app "$BACKEND_DIR/.venv/bin/pip" install --quiet --upgrade pip
+    # CPU-only PyTorch (about 200 MB) instead of the default CUDA build (several GB).
+    as_app "$BACKEND_DIR/.venv/bin/pip" install --quiet torch --index-url https://download.pytorch.org/whl/cpu
     as_app "$BACKEND_DIR/.venv/bin/pip" install --quiet -r "$BACKEND_DIR/requirements.txt"
+    log "Downloading the AI detector model into $HF_CACHE_DIR (first time: about 1.8 GB)"
+    mkdir -p "$HF_CACHE_DIR"
+    chown "$APP_USER:$APP_USER" "$HF_CACHE_DIR"
+    as_app bash -c "cd '$BACKEND_DIR' && HF_HOME='$HF_CACHE_DIR' .venv/bin/python deploy/fetch_model.py"         || die "Could not download the AI detector model (see above). Check HF_DETECTOR_MODEL in $BACKEND_DIR/.env and the network."
 }
 
 # Build the prerendered site, then swap it into place. The live site keeps being served

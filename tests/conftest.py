@@ -22,3 +22,44 @@ def reset_rate_limiters():
         security.contact_rate_limiter,
     ):
         limiter._hits.clear()
+
+
+class FakeDetector:
+    """Stands in for the 1.7 GB model in unit tests. `prob` is returned for every text unless a
+    text contains a key of `by_marker`, in which case that value is used."""
+
+    def __init__(self):
+        self.prob = 0.5
+        self.by_marker: dict[str, float] = {}
+        self.calls: list[list[str]] = []
+
+    def count_tokens(self, text: str) -> int:
+        return len(text.split())
+
+    def probabilities(self, texts: list[str]) -> list[float]:
+        self.calls.append(list(texts))
+        out = []
+        for t in texts:
+            hits = [p for marker, p in self.by_marker.items() if marker in t]
+            out.append(sum(hits) / len(hits) if hits else self.prob)
+        return out
+
+
+def pytest_configure(config):
+    config.addinivalue_line("markers", "real_model: runs the real detector model (set RUN_MODEL_TESTS=1)")
+
+
+@pytest.fixture(autouse=True)
+def fake_detector(request, monkeypatch):
+    """Unit tests use FakeDetector; tests marked real_model use the real model."""
+    if request.node.get_closest_marker("real_model"):
+        yield None
+        return
+    from app.services.detector import AIDetector, detector
+
+    fake = FakeDetector()
+    monkeypatch.setattr(AIDetector, "state", property(lambda self: "ready"))
+    monkeypatch.setattr(detector, "start_background_load", lambda: None)
+    monkeypatch.setattr(detector, "count_tokens", fake.count_tokens)
+    monkeypatch.setattr(detector, "probabilities", fake.probabilities)
+    yield fake

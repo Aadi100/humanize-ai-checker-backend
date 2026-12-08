@@ -10,14 +10,20 @@ User=__APP_USER__
 Group=__APP_USER__
 # The app reads __BACKEND_DIR__/.env itself (pydantic-settings), relative to this directory.
 WorkingDirectory=__BACKEND_DIR__
-# Bound to localhost only: nginx is the only way in.
-ExecStart=__BACKEND_DIR__/.venv/bin/uvicorn app.main:app --host 127.0.0.1 --port __API_PORT__ --workers 2 --no-server-header
+# The AI detector model is loaded from the local cache only (the deploy scripts download it).
+Environment=HF_HOME=__HF_CACHE_DIR__
+Environment=HF_HUB_OFFLINE=1
+Environment=TRANSFORMERS_OFFLINE=1
+Environment=TOKENIZERS_PARALLELISM=false
+# Bound to localhost only: nginx is the only way in. One worker: each worker would load its own
+# copy of the model (about 2 GB); requests run concurrently in its thread pool.
+ExecStart=__BACKEND_DIR__/.venv/bin/uvicorn app.main:app --host 127.0.0.1 --port __API_PORT__ --workers 1 --no-server-header
 Restart=always
 RestartSec=3
 
-# Share the VPS politely with the other apps: cap memory so a runaway request can't starve them.
-# Raise this to 4G if you install requirements-ml.txt (Offline AI / Deep Scan).
-MemoryMax=1G
+# Share the VPS politely with the other apps: the detector model needs about 3 GB, and this cap
+# stops the API from ever taking more than 4 GB from them.
+MemoryMax=4G
 Nice=5
 
 # Hardening
@@ -26,6 +32,8 @@ PrivateTmp=yes
 ProtectSystem=full
 # read-only when the app lives under /home (it only needs to read its code there), otherwise yes
 ProtectHome=__PROTECT_HOME__
+# Hugging Face may write lock files next to the cached model.
+ReadWritePaths=__HF_CACHE_DIR__
 ProtectKernelTunables=yes
 ProtectControlGroups=yes
 

@@ -5,11 +5,8 @@ This is the API behind the AI Checker, Text Humanizer and Plagiarism Checker. Us
 Frontend: [humanize-ai-checker-frontend](https://github.com/Aadi100/humanize-ai-checker-frontend)
 
 ## Features
-- **AI pattern checker** (`POST /api/check`) scores text using sentence-length variation, AI cliché detection, vocabulary diversity and repeated sentence openings. It can also blend in an optional local neural detector ("Deep Scan").
-- **Humanizer** (`POST /api/humanize`) has three rewrite modes:
-  1. **Fast Polish**: offline phrasing cleanup and rhythm variation that always gives the same output for the same input.
-  2. **Smart AI**: tone-aware cloud rewriting through DeepSeek. The API key stays on the server.
-  3. **Offline AI**: paraphrasing with a local seq2seq model. Needs the optional ML packages.
+- **AI checker** (`POST /api/check`) scores text with a neural classifier running on the server: [desklib/ai-text-detector-v1.01](https://huggingface.co/desklib/ai-text-detector-v1.01) (DeBERTa-v3-large, MIT licence, trained on the RAID benchmark). Long texts are scored in chunks of up to 600 tokens, combined by length; passages of 45+ words are scored separately for the sentence highlighting. Burstiness, sentence length and vocabulary variety are returned as descriptive statistics only. The model loads in the background at startup; until it is ready the endpoint answers 503 with `Retry-After`, and `GET /api/capabilities` reports `detector: "loading"`.
+- **Humanizer** (`POST /api/humanize`) rewrites text with DeepSeek in the chosen tone (natural, casual, professional, academic) and strength (light, medium, strong), then scores the original and the rewrite with the detector. The API key stays on the server.
 - **Plagiarism & similarity checker** (`POST /api/plagiarism`) compares an essay against up to 3 reference texts and/or the web. Each sentence is matched with word 3-gram containment plus in-order word coverage, so it flags **exact**, **near-exact** and **partial** matches and names the source. Web search uses the Tavily Search API with exact-phrase matching: it searches the essay's most distinctive sentences as quoted phrases and compares every sentence against the returned page excerpts. Essays and references are never stored.
 - **Analytics** (`POST /api/visit`, `GET /api/stats`, which needs an admin token) count visits, unique visitors via salted daily IP hashes, checks, rewrites and plagiarism checks.
 - **Security** covers server-side-only credentials (`SecretStr`), strict CORS and security headers, per-IP sliding-window rate limits, proxy-aware client IPs, regex patterns protected against ReDoS, and stripping of control characters from input.
@@ -29,12 +26,13 @@ uvicorn app.main:app --port 8000
 | `MONGODB_URI`, `MONGODB_DB_NAME` | Local MongoDB by default. Use a `mongodb+srv://...` URI for Atlas. |
 | `ADMIN_STATS_TOKEN` | Enables `GET /api/stats` (send it in the `X-Admin-Token` header). |
 | `ANALYTICS_SALT` | Salt for visitor hashes. If empty, one is generated once and stored in MongoDB (`app_meta`). |
-| `DEEPSEEK_API_KEY` | Enables **Smart AI** mode. |
+| `DEEPSEEK_API_KEY` | Enables the **humanizer** (required for rewrites). `DEEPSEEK_MODEL` defaults to `deepseek-chat`. |
+| `HF_DETECTOR_MODEL`, `HF_DETECTOR_REVISION` | Hugging Face detector model and optional pinned commit. `DETECTOR_THREADS` (0 = half the cores) sets CPU threads. |
 | `TAVILY_API_KEY` | Enables **web search** in the plagiarism checker (key from tavily.com, starts with `tvly-`). `PLAGIARISM_MAX_WEB_QUERIES` caps searches per check (default 8, 1 credit each). |
 | `TRUSTED_PROXY_COUNT` | Number of reverse proxies in front of the API (0 = connect directly). |
 | `CORS_ORIGINS` | Comma-separated list of allowed frontend origins. |
 
-Run `pip install -r requirements-ml.txt` to enable **Offline AI** and **Deep Scan**.
+The detector needs about 3 GB of RAM and downloads about 1.8 GB of model files on first start (or run `python deploy/fetch_model.py` beforehand). On a machine without a GPU, install the CPU build of PyTorch first: `pip install torch --index-url https://download.pytorch.org/whl/cpu`.
 
 Check usage stats:
 ```powershell
@@ -43,7 +41,8 @@ curl -H "X-Admin-Token: YOUR_TOKEN" http://127.0.0.1:8000/api/stats
 
 ## Tests
 ```powershell
-python -m pytest
+python -m pytest                     # unit tests use a stand-in for the model
+$env:RUN_MODEL_TESTS = "1"; python -m pytest tests/test_detector_samples.py -s   # real model accuracy
 ```
 
 ## Production Deployment

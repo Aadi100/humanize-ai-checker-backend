@@ -1,5 +1,4 @@
-"""Regression tests for paragraph handling, grammar guards, proxy IPs, rate limiter memory,
-analytics reconnect backoff and the ML result cache."""
+"""Regression tests for proxy IPs, rate limiter memory and analytics reconnect backoff."""
 
 import time
 from types import SimpleNamespace
@@ -7,50 +6,12 @@ from unittest.mock import MagicMock
 from pymongo.errors import ServerSelectionTimeoutError
 from pydantic import SecretStr
 from app.security import SlidingWindowRateLimiter, get_client_ip
-from app.services import checker
 from app.services.analytics import AnalyticsService
-from app.services.humanizer import humanize_fast
 
 
 def _request(peer: str, xff: str | None = None):
     headers = {"x-forwarded-for": xff} if xff is not None else {}
     return SimpleNamespace(client=SimpleNamespace(host=peer), headers=headers)
-
-
-# --- Humanizer ---------------------------------------------------------------
-
-
-def test_fast_mode_preserves_paragraph_breaks():
-    text = (
-        "Furthermore, the first paragraph talks about planning.\n\n"
-        "Moreover, the second paragraph covers execution and results."
-    )
-    rewritten, _ = humanize_fast(text, tone="natural", strength="strong")
-    paragraphs = rewritten.split("\n\n")
-    assert len(paragraphs) == 2
-    assert paragraphs[0].startswith("Also,")
-    assert paragraphs[1].startswith("Plus,")
-
-
-def test_leading_cliche_removed_mid_text_still_capitalized():
-    text = "First line here.\n\nIn today's fast-paced world, teams move quickly."
-    rewritten, _ = humanize_fast(text, tone="natural", strength="light")
-    assert rewritten.split("\n\n")[1].startswith("Teams")
-
-
-def test_contractions_not_applied_before_clause_end():
-    rewritten, _ = humanize_fast("That is what it is. It is fine.", tone="casual", strength="medium")
-    assert "what it is." in rewritten
-    assert "That's" in rewritten
-    assert "It's fine" in rewritten
-
-
-def test_noun_leverage_and_foster_care_untouched():
-    text = "We gained leverage over rivals. Foster care is vital. We leverage tools to foster growth."
-    rewritten, _ = humanize_fast(text, tone="professional", strength="light")
-    assert "gained leverage over" in rewritten
-    assert "Foster care" in rewritten
-    assert "We use tools to encourage growth" in rewritten
 
 
 # --- Client IP / rate limiter -----------------------------------------------
@@ -156,21 +117,3 @@ def test_events_are_tagged_and_stats_filtered_by_site(monkeypatch):
     assert pipelines, "stats should run aggregations"
     for pipeline in pipelines:
         assert pipeline[0]["$match"]["site"] == "humanizer"
-
-
-# --- ML cache -------------------------------------------------------------------
-
-
-def test_ml_detector_result_is_cached(monkeypatch):
-    calls = []
-
-    def fake_detector(text, model_name):
-        calls.append(text)
-        return 77.0
-
-    monkeypatch.setattr(checker, "_run_ml_detector", fake_detector)
-    checker._ml_cache.clear()
-    assert checker._cached_ml_probability("same text", "m") == 77.0
-    assert checker._cached_ml_probability("same text", "m") == 77.0
-    assert len(calls) == 1
-    assert all("same text" not in key for key in checker._ml_cache)

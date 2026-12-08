@@ -9,8 +9,11 @@ class Settings(BaseSettings):
     deepseek_api_key: SecretStr = SecretStr("")
     deepseek_base_url: str = "https://api.deepseek.com"
     deepseek_model: str = "deepseek-chat"
-    hf_detector_model: str = "roberta-base-openai-detector"
-    hf_humanizer_model: str = "Vamsi/T5_Paraphrase_Paws"
+    # Neural AI-text detector (Hugging Face model id). Pin HF_DETECTOR_REVISION to a commit for
+    # reproducible deploys. DETECTOR_THREADS=0 uses half the CPU cores, leaving room for other apps.
+    hf_detector_model: str = "desklib/ai-text-detector-v1.01"
+    hf_detector_revision: str = ""
+    detector_threads: int = Field(default=0, ge=0, le=64)
     cors_origins: str = "http://localhost:5173,http://127.0.0.1:5173"
     enable_docs: bool = False
 

@@ -35,6 +35,8 @@ main() {
     fi
 
     select_node
+    check_resources
+    migrate_backend_env
     install_backend_deps
     install_service
     restart_service_and_check

@@ -1,115 +1,100 @@
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
 from fastapi.testclient import TestClient
 from pydantic import SecretStr
+
 from app.main import app
-from app.services.humanizer import humanize_fast
 
 client = TestClient(app)
 
-
 SAMPLE_TEXT = (
     "In today's fast-paced world, it is important to note that teams utilize automation. "
-    "Furthermore, they do not always delve into why a workflow cannot scale, and they leverage rigid tools "
-    "that make every deployment feel slow and overly complicated."
+    "Furthermore, they do not always delve into why a workflow cannot scale."
 )
+REWRITE = "Teams use automation a lot. They don't always stop to ask why a workflow won't scale."
 
 
-def test_fast_mode_replaces_cliches_and_applies_contractions():
-    rewritten, notes = humanize_fast(SAMPLE_TEXT, tone="casual", strength="strong")
-
-    lowered = rewritten.lower()
-    assert "utilize" not in lowered
-    assert "delve" not in lowered
-    assert "furthermore" not in lowered
-    assert "don't" in lowered or "can't" in lowered
-    assert len(notes) >= 2
-
-
-def test_academic_tone_avoids_casual_contractions():
-    text = "Researchers do not utilize outdated baselines and cannot ignore variance."
-    rewritten, _ = humanize_fast(text, tone="academic", strength="medium")
-
-    assert "don't" not in rewritten.lower()
-    assert "can't" not in rewritten.lower()
-    assert "use" in rewritten.lower()
-
-
-def test_capabilities_endpoint_exposes_only_booleans():
-    response = client.get("/api/capabilities")
-    assert response.status_code == 200
-    body = response.json()
-    assert set(body.keys()) == {"fast", "cloud", "local", "web_search"}
-    assert all(isinstance(v, bool) for v in body.values())
-    assert body["fast"] is True
-    assert isinstance(body["cloud"], bool)
-    assert isinstance(body["local"], bool)
-
-
-def test_humanize_fast_endpoint_returns_before_and_after():
-    response = client.post(
-        "/api/humanize",
-        json={"text": SAMPLE_TEXT, "mode": "fast", "tone": "natural", "strength": "strong"},
-    )
-    assert response.status_code == 200
-    body = response.json()
-    assert body["mode_used"] == "fast"
-    assert body["after_check"]["overall_score"] <= body["before_check"]["overall_score"]
-
-
-def test_humanize_cloud_missing_server_key_returns_503(monkeypatch):
-    fake_settings = type(
+def _settings(key: str):
+    return type(
         "S",
         (),
         {
-            "deepseek_api_key": SecretStr(""),
+            "deepseek_api_key": SecretStr(key),
             "deepseek_base_url": "https://api.deepseek.com",
             "deepseek_model": "deepseek-chat",
         },
     )()
-    monkeypatch.setattr("app.services.humanizer.get_settings", lambda: fake_settings)
-    response = client.post(
-        "/api/humanize",
-        json={"text": SAMPLE_TEXT, "mode": "cloud", "tone": "natural", "strength": "medium"},
-    )
+
+
+def _deepseek_response(status: int = 200, content: str = REWRITE, finish_reason: str = "stop"):
+    resp = MagicMock()
+    resp.status_code = status
+    resp.json = lambda: {"choices": [{"message": {"content": content}, "finish_reason": finish_reason}]}
+    return resp
+
+
+@pytest.fixture
+def server_key(monkeypatch):
+    monkeypatch.setattr("app.services.humanizer.get_settings", lambda: _settings("sk-server-only-key-12345"))
+
+
+def test_capabilities_reports_detector_state_and_features(monkeypatch):
+    monkeypatch.setattr("app.services.humanizer.get_settings", lambda: _settings(""))
+    body = client.get("/api/capabilities").json()
+    assert set(body) == {"detector", "humanizer", "web_search"}
+    assert body["detector"] == "ready"
+    assert body["humanizer"] is False
+    assert isinstance(body["web_search"], bool)
+
+
+def test_humanize_without_server_key_returns_503(monkeypatch):
+    monkeypatch.setattr("app.services.humanizer.get_settings", lambda: _settings(""))
+    response = client.post("/api/humanize", json={"text": SAMPLE_TEXT})
     assert response.status_code == 503
-    assert "Smart AI mode is not enabled" in response.json()["detail"]
+    assert "isn't enabled" in response.json()["detail"]
 
 
-def test_humanize_cloud_uses_server_key_only_and_ignores_client_headers(monkeypatch):
-    fake_settings = type(
-        "S",
-        (),
-        {
-            "deepseek_api_key": SecretStr("sk-server-only-key-12345"),
-            "deepseek_base_url": "https://api.deepseek.com",
-            "deepseek_model": "deepseek-chat",
-        },
-    )()
-    monkeypatch.setattr("app.services.humanizer.get_settings", lambda: fake_settings)
-
-    fake_json = {
-        "choices": [
-            {"message": {"content": "Teams today use automation without always stopping to ask why a workflow fails to scale."}}
-        ]
-    }
-    mock_response = AsyncMock()
-    mock_response.status_code = 200
-    mock_response.json = lambda: fake_json
-
-    with patch("httpx.AsyncClient.post", new=AsyncMock(return_value=mock_response)) as mock_post:
+def test_humanize_uses_server_key_only_and_rechecks_both_texts(server_key, fake_detector):
+    fake_detector.by_marker = {"fast-paced": 0.9, "Teams use": 0.2}
+    with patch("httpx.AsyncClient.post", new=AsyncMock(return_value=_deepseek_response())) as mock_post:
         response = client.post(
             "/api/humanize",
             headers={"X-API-Key": "sk-attacker-injected-key"},
-            json={
-                "text": SAMPLE_TEXT,
-                "mode": "cloud",
-                "tone": "natural",
-                "strength": "medium",
-            },
+            json={"text": SAMPLE_TEXT, "tone": "casual", "strength": "strong"},
         )
     assert response.status_code == 200
-    sent_auth = mock_post.call_args.kwargs["headers"]["Authorization"]
-    assert sent_auth == "Bearer sk-server-only-key-12345"
+    kwargs = mock_post.call_args.kwargs
+    assert kwargs["headers"]["Authorization"] == "Bearer sk-server-only-key-12345"
+    assert kwargs["json"]["temperature"] == 1.0
+    assert kwargs["json"]["messages"][1]["content"] == SAMPLE_TEXT
+    assert "relaxed and conversational" in kwargs["json"]["messages"][0]["content"]
+
     data = response.json()
-    assert data["mode_used"] == "cloud"
-    assert "Teams today use automation" in data["humanized_text"]
+    assert data["humanized_text"] == REWRITE
+    assert data["before_check"]["overall_score"] == 90.0
+    assert data["after_check"]["overall_score"] == 20.0
+    assert any("DeepSeek" in n for n in data["notes"])
+
+
+def test_truncated_rewrite_adds_note(server_key):
+    with patch("httpx.AsyncClient.post", new=AsyncMock(return_value=_deepseek_response(finish_reason="length"))):
+        data = client.post("/api/humanize", json={"text": SAMPLE_TEXT}).json()
+    assert any("too long" in n for n in data["notes"])
+
+
+@pytest.mark.parametrize(
+    "status, expected",
+    [(401, 502), (402, 503), (429, 429), (500, 502)],
+)
+def test_deepseek_errors_are_mapped(server_key, status, expected):
+    with patch("httpx.AsyncClient.post", new=AsyncMock(return_value=_deepseek_response(status=status))):
+        response = client.post("/api/humanize", json={"text": SAMPLE_TEXT})
+    assert response.status_code == expected
+    assert "sk-server" not in response.text
+
+
+def test_empty_rewrite_is_an_error(server_key):
+    with patch("httpx.AsyncClient.post", new=AsyncMock(return_value=_deepseek_response(content="   "))):
+        response = client.post("/api/humanize", json={"text": SAMPLE_TEXT})
+    assert response.status_code == 502

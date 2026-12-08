@@ -8,7 +8,6 @@ MAX_TEXT_LENGTH = 15000
 
 class CheckRequest(BaseModel):
     text: str = Field(..., min_length=1, max_length=MAX_TEXT_LENGTH, description="Text to analyze.")
-    use_ml_detector: bool = Field(default=False, description="Whether to run the optional local ML detector.")
 
     @field_validator("text")
     @classmethod
@@ -18,20 +17,20 @@ class CheckRequest(BaseModel):
 
 class SentenceAnalysis(BaseModel):
     text: str
-    ai_score: float = Field(..., ge=0.0, le=100.0)
+    ai_score: float = Field(..., ge=0.0, le=100.0, description="AI probability of the passage this sentence belongs to.")
     label: Literal["low", "medium", "high"]
     reasons: list[str] = Field(default_factory=list)
 
 
 class MetricsBreakdown(BaseModel):
-    burstiness: float = Field(..., description="Normalized sentence-length variation score (0-100, higher is more human-like).")
+    """Descriptive statistics. They are shown for context and don't affect the AI score."""
+
+    burstiness: float = Field(..., description="Sentence-length variation (0-100).")
     avg_sentence_length: float
-    vocabulary_richness: float = Field(..., description="Unique word ratio percentage (0-100).")
-    cliche_count: int
-    matched_cliches: list[str] = Field(default_factory=list)
+    vocabulary_richness: float = Field(..., description="Length-adjusted unique-word ratio (0-100).")
     sentence_count: int
     word_count: int
-    ml_ai_probability: float | None = None
+    passages_scored: int = Field(..., description="Number of passages the model scored for highlighting.")
 
 
 class CheckResponse(BaseModel):
@@ -44,10 +43,8 @@ class CheckResponse(BaseModel):
 
 class HumanizeRequest(BaseModel):
     text: str = Field(..., min_length=1, max_length=MAX_TEXT_LENGTH, description="Input text to rewrite.")
-    mode: Literal["fast", "cloud", "local"] = "fast"
     tone: Literal["natural", "casual", "professional", "academic"] = "natural"
     strength: Literal["light", "medium", "strong"] = "medium"
-    use_ml_detector: bool = False
 
     @field_validator("text")
     @classmethod
@@ -57,16 +54,14 @@ class HumanizeRequest(BaseModel):
 
 class HumanizeResponse(BaseModel):
     humanized_text: str
-    mode_used: Literal["fast", "cloud", "local"]
     before_check: CheckResponse
     after_check: CheckResponse
     notes: list[str] = Field(default_factory=list)
 
 
 class CapabilitiesResponse(BaseModel):
-    fast: bool
-    cloud: bool
-    local: bool
+    detector: Literal["not_installed", "loading", "ready", "error"]
+    humanizer: bool
     web_search: bool
 
 

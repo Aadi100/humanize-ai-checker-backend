@@ -167,14 +167,14 @@ class AnalyticsService:
             unique_today = count_unique({"created_at": {"$gte": today_start}})
             unique_7d = count_unique({"created_at": {"$gte": seven_days_ago}})
 
-            mode_breakdown = {"fast": 0, "cloud": 0, "local": 0}
+            mode_breakdown: dict[str, int] = {}
             for doc in collection.aggregate(
                 [
                     only_this_site({"event_type": "humanize", "mode": {"$ne": None}}),
                     {"$group": {"_id": "$mode", "count": {"$sum": 1}}},
                 ]
             ):
-                if doc["_id"] in mode_breakdown:
+                if isinstance(doc["_id"], str):
                     mode_breakdown[doc["_id"]] = doc["count"]
 
             avg_reduction: float | None = None

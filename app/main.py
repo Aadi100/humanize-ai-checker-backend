@@ -29,12 +29,8 @@ from app.security import (
 )
 from app.services.analytics import analytics_service
 from app.services.checker import analyze_text
-from app.services.humanizer import (
-    humanize_cloud,
-    humanize_fast,
-    humanize_local,
-)
-from app.services.ml_runtime import is_ml_installed
+from app.services.detector import DetectorUnavailable, detector
+from app.services.humanizer import humanize, is_humanizer_enabled
 from app.services.plagiarism import check_plagiarism, is_web_search_enabled
 
 settings = get_settings()
@@ -43,6 +39,7 @@ settings = get_settings()
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     await analytics_service.connect()
+    detector.start_background_load()  # ~1.8 GB model; loads while the server already answers
     try:
         yield
     finally:
@@ -51,7 +48,7 @@ async def lifespan(_app: FastAPI):
 
 app = FastAPI(
     title="AI Checker & Text Humanizer API",
-    version="1.1.0",
+    version="2.0.0",
     lifespan=lifespan,
     docs_url="/docs" if settings.enable_docs else None,
     redoc_url="/redoc" if settings.enable_docs else None,
@@ -79,6 +76,11 @@ async def add_security_headers(request: Request, call_next):
     return response
 
 
+@app.exception_handler(DetectorUnavailable)
+async def detector_unavailable_handler(_request: Request, exc: DetectorUnavailable) -> JSONResponse:
+    return JSONResponse(status_code=503, content={"detail": exc.message}, headers={"Retry-After": "30"})
+
+
 @app.exception_handler(Exception)
 async def unhandled_exception_handler(_request: Request, _exc: Exception) -> JSONResponse:
     return JSONResponse(status_code=500, content={"detail": "Internal server error."})
@@ -92,9 +94,8 @@ def health() -> dict[str, str]:
 @app.get("/api/capabilities", response_model=CapabilitiesResponse)
 def get_capabilities() -> CapabilitiesResponse:
     return CapabilitiesResponse(
-        fast=True,
-        cloud=bool(settings.deepseek_api_key.get_secret_value().strip()),
-        local=is_ml_installed(),
+        detector=detector.state,
+        humanizer=is_humanizer_enabled(),
         web_search=is_web_search_enabled(),
     )
 
@@ -121,7 +122,7 @@ async def record_visit(request: Request) -> VisitResponse:
 
 @app.post("/api/check", response_model=CheckResponse, dependencies=[Depends(check_rate_limiter.check)])
 async def check_text(request: Request, payload: CheckRequest, background: BackgroundTasks) -> CheckResponse:
-    result = await run_in_threadpool(analyze_text, payload.text, payload.use_ml_detector)
+    result = await run_in_threadpool(analyze_text, payload.text)
     # Analytics runs after the response is sent so a slow/unavailable DB never delays users.
     background.add_task(
         analytics_service.record_event,
@@ -135,34 +136,16 @@ async def check_text(request: Request, payload: CheckRequest, background: Backgr
 
 @app.post("/api/humanize", response_model=HumanizeResponse, dependencies=[Depends(humanize_rate_limiter.check)])
 async def humanize_text(request: Request, payload: HumanizeRequest, background: BackgroundTasks) -> HumanizeResponse:
-    before_check = await run_in_threadpool(analyze_text, payload.text, payload.use_ml_detector)
-
-    if payload.mode == "cloud":
-        rewritten, notes = await humanize_cloud(
-            payload.text,
-            tone=payload.tone,
-            strength=payload.strength,
-        )
-    elif payload.mode == "local":
-        rewritten, notes = await run_in_threadpool(
-            humanize_local,
-            payload.text,
-            payload.tone,
-            payload.strength,
-        )
-    else:
-        rewritten, notes = humanize_fast(
-            payload.text,
-            tone=payload.tone,
-            strength=payload.strength,
-        )
-
-    after_check = await run_in_threadpool(analyze_text, rewritten, payload.use_ml_detector)
+    if not is_humanizer_enabled():
+        raise HTTPException(status_code=503, detail="The humanizer isn't enabled on this server yet.")
+    before_check = await run_in_threadpool(analyze_text, payload.text)
+    rewritten, notes = await humanize(payload.text, tone=payload.tone, strength=payload.strength)
+    after_check = await run_in_threadpool(analyze_text, rewritten)
     background.add_task(
         analytics_service.record_event,
         "humanize",
         get_client_ip(request),
-        mode=payload.mode,
+        mode="deepseek",
         tone=payload.tone,
         strength=payload.strength,
         word_count=before_check.metrics.word_count,
@@ -171,7 +154,6 @@ async def humanize_text(request: Request, payload: HumanizeRequest, background: 
     )
     return HumanizeResponse(
         humanized_text=rewritten,
-        mode_used=payload.mode,
         before_check=before_check,
         after_check=after_check,
         notes=notes,

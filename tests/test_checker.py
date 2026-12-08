@@ -1,62 +1,103 @@
 from fastapi.testclient import TestClient
+
 from app.main import app
+from app.services import checker
 from app.services.checker import analyze_text
+from app.services.detector import DetectorUnavailable, detector
 
 client = TestClient(app)
 
-
-ROBOTIC_SAMPLE = (
-    "In today's fast-paced world, artificial intelligence plays a crucial role in modern software development. "
-    "Furthermore, organizations must delve into comprehensive strategies to leverage nuanced automation effectively. "
-    "Moreover, this multifaceted transformation is a testament to technological progress that underscores innovation. "
-    "In conclusion, adopting these seamless workflows is paramount for long-term success."
-)
-
-HUMAN_SAMPLE = (
+SAMPLE = (
     "Honestly, I didn't expect the deploy to work on the first try. "
     "We spent half of Tuesday chasing a weird CORS bug in local dev, and it turned out to be a missing slash! "
     "Once we fixed that, everything clicked. Short feedback loops make all the difference when you're shipping fast."
 )
 
 
-def test_robotic_text_scores_higher_than_human_text():
-    robotic = analyze_text(ROBOTIC_SAMPLE)
-    human = analyze_text(HUMAN_SAMPLE)
-
-    assert robotic.overall_score > human.overall_score
-    assert robotic.overall_score >= 60.0
-    assert robotic.metrics.cliche_count >= 5
-    assert human.metrics.burstiness > robotic.metrics.burstiness
-    assert len(robotic.sentences) == 4
+def _long_text(paragraphs: int, marker: str = "") -> str:
+    sentence = f"The committee reviewed the budget for the new library wing {marker}and asked for revised figures. "
+    return "\n".join(sentence * 6 for _ in range(paragraphs))
 
 
-def test_ml_detector_fallback_warning_when_ml_missing(monkeypatch):
-    monkeypatch.setattr("app.services.checker.is_ml_installed", lambda: False)
-    result = analyze_text(ROBOTIC_SAMPLE, use_ml_detector=True)
+def test_score_comes_from_the_model(fake_detector):
+    fake_detector.prob = 0.91
+    result = analyze_text(SAMPLE)
+    assert result.overall_score == 91.0
+    assert result.verdict == "Likely AI"
+    assert all(s.ai_score == 91.0 and s.label == "high" for s in result.sentences)
+    assert all(s.reasons == [] for s in result.sentences)
 
-    assert result.metrics.ml_ai_probability is None
-    assert any("Deep Scan (ML) skipped" in w for w in result.warnings)
+    fake_detector.prob = 0.12
+    result = analyze_text(SAMPLE)
+    assert result.overall_score == 12.0
+    assert result.verdict == "Likely Human"
 
 
-def test_check_endpoint_and_security_headers():
-    response = client.post("/api/check", json={"text": ROBOTIC_SAMPLE, "use_ml_detector": False})
+def test_verdict_thresholds(fake_detector):
+    for prob, verdict in ((0.70, "Likely AI"), (0.55, "Mixed / Edited"), (0.39, "Likely Human")):
+        fake_detector.prob = prob
+        assert analyze_text(SAMPLE).verdict == verdict
+
+
+def test_short_text_is_scored_once_with_a_warning(fake_detector):
+    short = "We shipped it on Friday. Nothing broke, which surprised everyone."
+    result = analyze_text(short)
+    assert len(fake_detector.calls) == 1 and fake_detector.calls[0] == [short]
+    assert result.metrics.passages_scored == 1
+    assert result.metrics.word_count < checker.SHORT_TEXT_WORDS
+    assert any("Short texts" in w for w in result.warnings)
+
+
+def test_long_text_is_split_into_passages_and_chunks_in_one_batch(fake_detector):
+    text = _long_text(30)  # ~2,500 words: several 600-token chunks and many passages
+    result = analyze_text(text)
+    assert len(fake_detector.calls) == 1, "the model should be called once per check"
+    batch = fake_detector.calls[0]
+    assert 1 < result.metrics.passages_scored <= checker.MAX_PASSAGES
+    assert all(len(t.split()) <= checker.CHUNK_TOKEN_BUDGET + 20 for t in batch)
+    assert result.warnings == []
+
+
+def test_sentences_take_their_passage_probability(fake_detector):
+    human = _long_text(3)
+    ai = _long_text(3, marker="AIMARK ")
+    fake_detector.by_marker = {"AIMARK": 0.95}
+    fake_detector.prob = 0.05
+    result = analyze_text(human + "\n" + ai)
+    first, last = result.sentences[0], result.sentences[-1]
+    assert first.label == "low" and last.label == "high"
+
+
+def test_check_endpoint_and_security_headers(fake_detector):
+    fake_detector.prob = 0.8
+    response = client.post("/api/check", json={"text": SAMPLE})
     assert response.status_code == 200
     assert response.headers["x-content-type-options"] == "nosniff"
     assert response.headers["x-frame-options"] == "DENY"
     assert response.headers["cache-control"] == "no-store"
-
     data = response.json()
-    assert data["verdict"] in ("Likely AI", "Mixed / Edited", "Likely Human")
-    assert "metrics" in data
+    assert data["overall_score"] == 80.0
+    assert data["metrics"]["passages_scored"] == 1
     assert len(data["sentences"]) == 4
 
 
+def test_check_returns_503_while_model_unavailable(monkeypatch):
+    def unavailable(texts):
+        raise DetectorUnavailable("The AI detector is still starting up. Please try again in a minute.")
+
+    monkeypatch.setattr(detector, "probabilities", unavailable)
+    response = client.post("/api/check", json={"text": SAMPLE})
+    assert response.status_code == 503
+    assert response.headers["retry-after"] == "30"
+    assert "starting up" in response.json()["detail"]
+
+
 def test_empty_and_whitespace_text_rejected():
-    assert client.post("/api/check", json={"text": "", "use_ml_detector": False}).status_code == 422
-    assert client.post("/api/check", json={"text": "   \n\t  ", "use_ml_detector": False}).status_code == 422
+    assert client.post("/api/check", json={"text": ""}).status_code == 422
+    assert client.post("/api/check", json={"text": "   \n\t  "}).status_code == 422
 
 
 def test_control_characters_sanitized():
-    response = client.post("/api/check", json={"text": "Hello\x00 world\x07!", "use_ml_detector": False})
+    response = client.post("/api/check", json={"text": "Hello\x00 world\x07!"})
     assert response.status_code == 200
     assert response.json()["sentences"][0]["text"] == "Hello world!"

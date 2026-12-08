@@ -66,6 +66,7 @@ main() {
     fetch_frontend
     select_node
     write_state
+    check_resources
     install_backend_deps
     write_backend_env
     install_service
@@ -238,7 +239,7 @@ Next steps:
   1. Optional API keys:  sudo nano $BACKEND_DIR/.env
        MONGODB_URI=mongodb+srv://...   (Atlas usage stats; this VPS's IP must be in Atlas Network Access)
        MONGODB_DB_NAME=analytics  (same name on every website that shares the database)
-       DEEPSEEK_API_KEY=...           (Smart AI rewrites)
+       DEEPSEEK_API_KEY=sk-...         (the humanizer; required for rewrites)
        TAVILY_API_KEY=tvly-...        (web search in the plagiarism checker)
      then: sudo systemctl restart $SERVICE_NAME
   2. Submit https://$DOMAIN/sitemap.xml in Google Search Console and Bing Webmaster Tools.
