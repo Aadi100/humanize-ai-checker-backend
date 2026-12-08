@@ -14,6 +14,7 @@ import importlib.util
 import logging
 import os
 import threading
+import warnings
 from typing import Any, Literal
 
 from app.config import get_settings
@@ -93,17 +94,22 @@ class AIDetector:
                 return
             self._state = "loading"
             try:
-                import torch
-                from transformers import AutoTokenizer
+                with warnings.catch_warnings():
+                    # DeBERTa's code in transformers uses torch.jit.script, which newer PyTorch flags
+                    # with a FutureWarning (deprecated; "not supported in Python 3.14+"). It still
+                    # works, so this one notice is hidden; every other warning is still logged.
+                    warnings.filterwarnings("ignore", message=r".*torch\.jit\.script", category=FutureWarning)
+                    import torch
+                    from transformers import AutoTokenizer
 
-                settings = get_settings()
-                threads = settings.detector_threads or max(1, (os.cpu_count() or 2) // 2)
-                torch.set_num_threads(threads)
-                revision = settings.hf_detector_revision or None
-                tokenizer = AutoTokenizer.from_pretrained(settings.hf_detector_model, revision=revision)
-                model = _build_model_class().from_pretrained(
-                    settings.hf_detector_model, revision=revision, use_safetensors=True
-                )
+                    settings = get_settings()
+                    threads = settings.detector_threads or max(1, (os.cpu_count() or 2) // 2)
+                    torch.set_num_threads(threads)
+                    revision = settings.hf_detector_revision or None
+                    tokenizer = AutoTokenizer.from_pretrained(settings.hf_detector_model, revision=revision)
+                    model = _build_model_class().from_pretrained(
+                        settings.hf_detector_model, revision=revision, use_safetensors=True
+                    )
                 model.eval()
                 self._tokenizer, self._model = tokenizer, model
                 self._state = "ready"
