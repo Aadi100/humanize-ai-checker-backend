@@ -1,5 +1,6 @@
 from contextlib import asynccontextmanager
 import hmac
+import logging
 from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
@@ -38,6 +39,11 @@ settings = get_settings()
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    # Show the app's own INFO logs (e.g. the analytics connection result) in the service journal.
+    # basicConfig is a no-op when the root logger already has handlers, so this never overrides a
+    # logging setup provided by the host.
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
+    logging.getLogger("humanizer").setLevel(logging.INFO)
     await analytics_service.connect()
     detector.start_background_load()  # ~1.8 GB model; loads while the server already answers
     try:
