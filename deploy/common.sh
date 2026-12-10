@@ -122,6 +122,11 @@ migrate_backend_env() {
         sed -i 's|^HF_DETECTOR_MODEL=.*|HF_DETECTOR_MODEL=desklib/ai-text-detector-v1.01|' "$env"
     fi
     sed -i '/^HF_HUMANIZER_MODEL=/d' "$env"
+    # The plagiarism checker now searches in rounds and reads full pages; the old default cap of 8 is too low.
+    if grep -qE '^PLAGIARISM_MAX_WEB_QUERIES=8[[:space:]]*$' "$env"; then
+        log "Raising PLAGIARISM_MAX_WEB_QUERIES in $env from the old default 8 to 16"
+        sed -i 's|^PLAGIARISM_MAX_WEB_QUERIES=8[[:space:]]*$|PLAGIARISM_MAX_WEB_QUERIES=16|' "$env"
+    fi
     if ! grep -qE '^DEEPSEEK_API_KEY=.+' "$env"; then
         warn "DEEPSEEK_API_KEY is empty in $env: the humanizer stays off until you add it."
     fi

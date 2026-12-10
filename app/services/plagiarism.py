@@ -1,7 +1,12 @@
 """Plagiarism & similarity checker.
 
-Essay sentences are compared against (a) user-supplied reference texts and (b) optional
-web search snippets. Two signals are combined per sentence:
+Essay sentences are compared against (a) user-supplied reference texts and (b) pages found on
+the web. Web pages are found by exact-phrase searches for the essay's own sentences (with a
+keyword search as fallback when a phrase has no exact hits, which catches reworded copying);
+the full text of every page found is then indexed, so each essay sentence is compared against
+whole pages, not just the snippet a search returned. Searching runs in rounds: sentences that
+are still unmatched after a round are searched next, until the query budget is spent.
+Two signals are combined per sentence:
 
 * containment – share of the sentence's word 3-grams found in the candidate passage
   (robust exact-copy signal, order-insensitive across the passage), and
@@ -49,8 +54,10 @@ MAX_MATCHED_TEXT_CHARS = 400
 
 TAVILY_SEARCH_URL = "https://api.tavily.com/search"
 WEB_RESULTS_PER_QUERY = 5
-WEB_CONCURRENCY = 4
-WEB_TIMEOUT_SECONDS = 10.0
+WEB_CONCURRENCY = 6
+WEB_TIMEOUT_SECONDS = 15.0
+WEB_PAGE_MAX_CHARS = 300_000   # full page text indexed per result (raw_content), capped for memory
+WEB_MAX_ROUNDS = 3             # search rounds: first a spread sample, then still-unmatched sentences
 _WEB_CACHE_MAX = 256
 _WEB_CACHE_TTL_SECONDS = 3600.0
 
@@ -165,6 +172,15 @@ class SourceIndex:
         self.sources.setdefault(source.id, source)
         self._add_passage(source.id, snippet)
 
+    def add_web_page(self, source: _Source, page_text: str) -> None:
+        """Index a page's full text like a reference: every sentence and sentence pair."""
+        self.sources.setdefault(source.id, source)
+        sentences = [sent for _, sent in _segment(page_text[:WEB_PAGE_MAX_CHARS])]
+        for i, sentence in enumerate(sentences):
+            self._add_passage(source.id, sentence)
+            if i + 1 < len(sentences):
+                self._add_passage(source.id, f"{sentence} {sentences[i + 1]}")
+
     def match(self, tokens: list[str]) -> list[tuple[str, float, str]]:
         """Return up to MAX_MATCHES_PER_SENTENCE (source_id, score, passage_text), best first,
         at most one per source."""
@@ -274,8 +290,8 @@ class WebSearchError(Exception):
         self.message = message
 
 
-async def _tavily_search(client: httpx.AsyncClient, api_key: str, query: str) -> list[dict]:
-    cache_key = hashlib.sha256(query.encode("utf-8")).hexdigest()
+async def _tavily_search(client: httpx.AsyncClient, api_key: str, query: str, exact: bool = True) -> list[dict]:
+    cache_key = hashlib.sha256(f"{int(exact)}:{query}".encode("utf-8")).hexdigest()
     cached = _cache_get(cache_key)
     if cached is not None:
         return cached
@@ -288,10 +304,12 @@ async def _tavily_search(client: httpx.AsyncClient, api_key: str, query: str) ->
                 "search_depth": "basic",
                 "max_results": WEB_RESULTS_PER_QUERY,
                 "chunks_per_source": 3,
-                # Only pages that contain the quoted phrase: that's what plagiarism looks like.
-                "exact_match": True,
+                # exact=True: only pages containing the quoted phrase (verbatim copying).
+                # exact=False: keyword search, used when the phrase has no exact hits (reworded copying).
+                "exact_match": exact,
                 "include_answer": False,
-                "include_raw_content": False,
+                # Full page text, so every essay sentence can be compared against the whole page.
+                "include_raw_content": "text",
             },
             headers={"Accept": "application/json", "Authorization": f"Bearer {api_key}"},
         )
@@ -322,50 +340,93 @@ async def _tavily_search(client: httpx.AsyncClient, api_key: str, query: str) ->
         # Tavily joins the page's matching chunks with " [...] "; index each chunk separately.
         content = item.get("content") if isinstance(item.get("content"), str) else ""
         snippets = [_clean_snippet(chunk) for chunk in content.split("[...]")[:6]]
+        raw = item.get("raw_content")
+        page_text = _clean_snippet(raw[:WEB_PAGE_MAX_CHARS]) if isinstance(raw, str) else ""
         results.append(
             {
                 "url": url,
                 "title": _clean_snippet(item.get("title")) or urlparse(url).netloc,
                 "snippets": [s for s in snippets if s],
+                "page_text": page_text,
             }
         )
     _cache_put(cache_key, results)
     return results
 
 
+def _strip_quotes(query: str) -> str:
+    return query.strip('"')
+
+
 async def _collect_web_sources(
     index: SourceIndex, sentences: list[str], api_key: str, max_queries: int
 ) -> tuple[int, list[str]]:
-    """Run phrase searches and add every returned snippet to the index."""
-    picks = select_query_sentences(sentences, max_queries)
-    if not picks:
+    """Find web sources in rounds and index the full text of every page found.
+
+    Round 1 searches an evenly spread sample of sentences. Each later round searches only the
+    sentences that are still unmatched, so a copied passage whose source was found through one
+    sentence costs no further queries, and the budget goes to the parts not yet explained. A
+    phrase search with no exact hits is retried as a keyword search, which finds the source of
+    lightly reworded copying; the matcher then measures how close the wording is."""
+    tokens_by_sentence = [normalize_tokens(sent) for sent in sentences]
+    eligible = [i for i, toks in enumerate(tokens_by_sentence) if len(toks) >= MIN_WEB_QUERY_WORDS]
+    if not eligible:
         return 0, ["No sentences were long enough to search the web (8+ words needed)."]
 
-    queries = list(dict.fromkeys(build_query_phrase(sentences[i]) for i in picks))
     semaphore = asyncio.Semaphore(WEB_CONCURRENCY)
     warnings: list[str] = []
+    url_to_id: dict[str, str] = {}
+    searched: set[str] = set()
+    queries_used = 0
+
+    def is_matched(i: int) -> bool:
+        matches = index.match(tokens_by_sentence[i])
+        return bool(matches) and matches[0][1] >= PARTIAL_THRESHOLD
+
+    def index_results(all_results: list[list[dict]]) -> None:
+        for results in all_results:
+            for result in results:
+                source_id = url_to_id.setdefault(result["url"], f"web-{len(url_to_id) + 1}")
+                source = _Source(id=source_id, type="web", name=result["title"], url=result["url"])
+                if result.get("page_text"):
+                    index.add_web_page(source, result["page_text"])
+                for snippet in result["snippets"]:
+                    index.add_web_snippet(source, snippet)
 
     async with httpx.AsyncClient(timeout=WEB_TIMEOUT_SECONDS, follow_redirects=False) as client:
 
-        async def run(query: str) -> list[dict]:
+        async def run(query: str) -> tuple[list[dict], int]:
+            """Exact-phrase search, then a keyword search if nothing contained the phrase.
+            Returns the results and how many queries were spent."""
             async with semaphore:
                 try:
-                    return await _tavily_search(client, api_key, query)
+                    results = await _tavily_search(client, api_key, query, exact=True)
+                    if results:
+                        return results, 1
+                    return await _tavily_search(client, api_key, _strip_quotes(query), exact=False), 2
                 except WebSearchError as exc:
                     warnings.append(exc.message)
-                    return []
+                    return [], 1
 
-        all_results = await asyncio.gather(*(run(q) for q in queries))
+        for round_no in range(WEB_MAX_ROUNDS):
+            remaining = max_queries - queries_used
+            if remaining <= 0:
+                break
+            candidates = [i for i in eligible if build_query_phrase(sentences[i]) not in searched]
+            if round_no > 0:
+                candidates = [i for i in candidates if not is_matched(i)]
+            if not candidates:
+                break
+            # Each search may spend two queries (phrase, then keyword fallback).
+            picks = select_query_sentences([sentences[i] for i in candidates], max(1, remaining // 2))
+            queries = list(dict.fromkeys(build_query_phrase(sentences[candidates[p]]) for p in picks))
+            searched.update(queries)
 
-    url_to_id: dict[str, str] = {}
-    for results in all_results:
-        for result in results:
-            source_id = url_to_id.setdefault(result["url"], f"web-{len(url_to_id) + 1}")
-            source = _Source(id=source_id, type="web", name=result["title"], url=result["url"])
-            for snippet in result["snippets"]:
-                index.add_web_snippet(source, snippet)
+            outcomes = await asyncio.gather(*(run(q) for q in queries))
+            queries_used += sum(spent for _, spent in outcomes)
+            index_results([results for results, _ in outcomes])
 
-    return len(queries), list(dict.fromkeys(warnings))
+    return queries_used, list(dict.fromkeys(warnings))
 
 
 # ---------------------------------------------------------------------------
@@ -470,8 +531,8 @@ async def check_plagiarism(payload: PlagiarismRequest) -> PlagiarismResponse:
 
     if web_used:
         warnings.append(
-            "Web check samples the essay's most distinctive sentences and compares search snippets; "
-            "it cannot see paywalled or unindexed sources."
+            f"Web check ran {web_queries} searches and compared every sentence against the full text of "
+            "each page found; it cannot see paywalled or unindexed sources."
         )
 
     return PlagiarismResponse(

@@ -206,4 +206,94 @@ def test_web_results_are_cached(monkeypatch):
     with patch("httpx.AsyncClient.post", new=mock_post):
         client.post("/api/plagiarism", json={"text": ESSAY, "search_web": True})
         client.post("/api/plagiarism", json={"text": ESSAY, "search_web": True})
-    assert mock_post.await_count == 1
+    # First request: exact-phrase search, then the keyword fallback. Second request: both cached.
+    assert mock_post.await_count == 2
+    assert mock_post.call_args_list[0].kwargs["json"]["exact_match"] is True
+    assert mock_post.call_args_list[1].kwargs["json"]["exact_match"] is False
+    assert not mock_post.call_args_list[1].kwargs["json"]["query"].startswith('"')
+
+
+def _web_settings(monkeypatch, max_queries=8):
+    plagiarism._web_cache.clear()
+    monkeypatch.setattr("app.services.plagiarism.get_settings", lambda: _settings("tvly-test-key-123", max_queries))
+    monkeypatch.setattr("app.main.is_web_search_enabled", lambda: True)
+
+
+def test_full_page_text_is_compared_not_just_the_snippet(monkeypatch):
+    """The snippet only covers sentence 1; sentence 2's source text is elsewhere on the page."""
+    _web_settings(monkeypatch)
+    page = {
+        "url": "https://history.example.org/full",
+        "title": "Full page",
+        "content": "The industrial revolution transformed rural economies into urban manufacturing centers.",
+        "raw_content": "Intro paragraph about the era.\n\n" + REFERENCE + "\n\nFooter links.",
+    }
+    with patch("httpx.AsyncClient.post", new=AsyncMock(return_value=_tavily_response([page]))) as mock_post:
+        body = client.post("/api/plagiarism", json={"text": ESSAY, "search_web": True}).json()
+    assert mock_post.call_args.kwargs["json"]["include_raw_content"] == "text"
+    assert body["sentences"][0]["match_type"] == "exact"
+    assert body["sentences"][1]["match_type"] in ("near", "exact")  # only in raw_content
+    assert body["sentences"][2]["match_type"] == "none"
+    assert any("full text" in w for w in body["warnings"])
+
+
+def test_keyword_fallback_finds_reworded_source(monkeypatch):
+    """No page contains the exact phrase, but a keyword search finds the page it was reworded from."""
+    _web_settings(monkeypatch)
+    page = {"url": "https://history.example.org/src", "title": "Source", "content": "", "raw_content": REFERENCE}
+
+    async def fake_post(self, url, json, headers):
+        return _tavily_response([page] if json["exact_match"] is False else [])
+
+    with patch("httpx.AsyncClient.post", new=fake_post):
+        body = client.post("/api/plagiarism", json={"text": ESSAY, "search_web": True}).json()
+    assert body["sentences"][1]["match_type"] in ("near", "exact")
+    assert body["sources"][0]["url"] == "https://history.example.org/src"
+
+
+DISTINCT_SENTENCES = [
+    "The lighthouse keeper counted seven ships before the fog rolled in from the bay.",
+    "Our chemistry teacher kept a jar of marbles on the windowsill for reasons nobody knew.",
+    "Grandpa insisted the tractor ran better on cold mornings than on warm afternoons.",
+    "The bakery on Elm Street sells out of rye bread by nine most Saturdays.",
+    "Nobody expected the chess club to beat the debate team at bowling.",
+    "A single heron stood motionless at the edge of the drainage canal.",
+    "The museum guard hummed opera whenever the galleries were nearly empty.",
+    "Her cousin repaired vintage radios in a garage behind the hardware store.",
+    "The committee postponed the vote until the auditor finished reviewing receipts.",
+    "Thunder rattled the greenhouse panes while the tomatoes kept ripening anyway.",
+    "The ferry schedule changes twice a year and confuses tourists every time.",
+    "My neighbour trains carrier pigeons and swears they recognise his whistle.",
+    "The orchestra tuned for twenty minutes because the hall was unusually humid.",
+    "A borrowed ladder leaned against the barn for the whole of August.",
+    "The librarian stamped each book twice out of long and stubborn habit.",
+    "Fresh snow muffled the traffic noise until the ploughs came through at dawn.",
+    "The old mill wheel still turns when the creek runs high in spring.",
+    "Someone painted the fire hydrant purple and the council never found out who.",
+    "The night bus driver knew every regular passenger by their coffee order.",
+    "A stray dog followed the mail carrier along the entire coastal route.",
+]
+
+
+def test_later_rounds_search_only_unmatched_sentences(monkeypatch):
+    """Budget 8, 20 eligible sentences. Round 1 spends half the budget on a spread sample; each
+    later round searches only sentences still unmatched (rounds of 4, 2, 1 = 7 queries), never
+    one already explained by a page found earlier."""
+    _web_settings(monkeypatch, max_queries=8)
+    essay = " ".join(DISTINCT_SENTENCES)
+    page = {"url": "https://x.example/p", "title": "p", "content": "", "raw_content": " ".join(DISTINCT_SENTENCES[:10])}
+    searched_phrases = []
+
+    async def fake_post(self, url, json, headers):
+        searched_phrases.append(json["query"])
+        return _tavily_response([page] if json["exact_match"] else [])
+
+    with patch("httpx.AsyncClient.post", new=fake_post):
+        body = client.post("/api/plagiarism", json={"text": essay, "search_web": True}).json()
+    assert body["web_queries"] == 7
+    types = [s["match_type"] for s in body["sentences"]]
+    assert all(t == "exact" for t in types[:10])
+    assert all(t == "none" for t in types[10:])
+    # After round 1, every search targets a sentence from the unmatched second half.
+    later = searched_phrases[4:]
+    assert later and all(any(w in " ".join(DISTINCT_SENTENCES[10:]) for w in [q.strip('"')]) for q in later)

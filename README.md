@@ -28,7 +28,7 @@ uvicorn app.main:app --port 8000
 | `ANALYTICS_SALT` | Salt for visitor hashes. If empty, one is generated once and stored in MongoDB (`app_meta`). |
 | `DEEPSEEK_API_KEY` | Enables the **humanizer** (required for rewrites). `DEEPSEEK_MODEL` defaults to `deepseek-chat`. |
 | `HF_DETECTOR_MODEL`, `HF_DETECTOR_REVISION` | Hugging Face detector model and optional pinned commit. `DETECTOR_THREADS` (0 = half the cores) sets CPU threads. |
-| `TAVILY_API_KEY` | Enables **web search** in the plagiarism checker (key from tavily.com, starts with `tvly-`). `PLAGIARISM_MAX_WEB_QUERIES` caps searches per check (default 8, 1 credit each). |
+| `TAVILY_API_KEY` | Enables **web search** in the plagiarism checker (key from tavily.com, starts with `tvly-`). `PLAGIARISM_MAX_WEB_QUERIES` caps searches per check (default 16, 1 credit each; the full text of every page found is compared against every sentence). |
 | `TRUSTED_PROXY_COUNT` | Number of reverse proxies in front of the API (0 = connect directly). |
 | `CORS_ORIGINS` | Comma-separated list of allowed frontend origins. |
 

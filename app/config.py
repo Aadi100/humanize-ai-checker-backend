@@ -32,7 +32,7 @@ class Settings(BaseSettings):
 
     # Plagiarism checker web search (Tavily Search API, https://tavily.com). Empty key disables it.
     tavily_api_key: SecretStr = SecretStr("")
-    plagiarism_max_web_queries: int = Field(default=8, ge=1, le=20)
+    plagiarism_max_web_queries: int = Field(default=16, ge=1, le=40)
 
     model_config = SettingsConfigDict(
         env_file=".env",
