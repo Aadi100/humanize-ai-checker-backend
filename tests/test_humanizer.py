@@ -64,11 +64,15 @@ def test_humanize_uses_server_key_only_and_rechecks_both_texts(server_key, fake_
             json={"text": SAMPLE_TEXT, "tone": "casual", "strength": "strong"},
         )
     assert response.status_code == 200
-    kwargs = mock_post.call_args.kwargs
-    assert kwargs["headers"]["Authorization"] == "Bearer sk-server-only-key-12345"
-    assert kwargs["json"]["temperature"] == 1.0
-    assert kwargs["json"]["messages"][1]["content"] == SAMPLE_TEXT
-    assert "relaxed and conversational" in kwargs["json"]["messages"][0]["content"]
+    assert mock_post.await_count == 3  # one candidate per voice, no refinement needed at 20%
+    for call in mock_post.call_args_list:
+        kwargs = call.kwargs
+        assert kwargs["headers"]["Authorization"] == "Bearer sk-server-only-key-12345"
+        assert kwargs["json"]["temperature"] == 1.1
+        assert kwargs["json"]["messages"][1]["content"] == SAMPLE_TEXT
+        assert "relaxed and conversational" in kwargs["json"]["messages"][0]["content"]
+    voices = {c.kwargs["json"]["messages"][0]["content"] for c in mock_post.call_args_list}
+    assert len(voices) == 3
 
     data = response.json()
     assert data["humanized_text"] == REWRITE
@@ -100,34 +104,84 @@ def test_empty_rewrite_is_an_error(server_key):
     assert response.status_code == 502
 
 
-def _sequenced(*contents: str):
-    return AsyncMock(side_effect=[_deepseek_response(content=c) for c in contents])
+def _sequenced(*responses):
+    return AsyncMock(side_effect=[r if not isinstance(r, str) else _deepseek_response(content=r) for r in responses])
 
 
-def test_still_flagged_rewrite_is_retried_and_best_version_wins(server_key, fake_detector):
-    fake_detector.by_marker = {"fast-paced": 0.9, "First pass": 0.8, "Second pass": 0.3}
-    mock = _sequenced("First pass text.", "Second pass text.")
+def test_lowest_scoring_candidate_wins(server_key, fake_detector):
+    fake_detector.by_marker = {"fast-paced": 0.9, "Spoken": 0.6, "Plain": 0.2, "Reflective": 0.5}
+    mock = _sequenced("Spoken version here.", "Plain version here.", "Reflective version here.")
     with patch("httpx.AsyncClient.post", new=mock):
         data = client.post("/api/humanize", json={"text": SAMPLE_TEXT}).json()
-    assert mock.await_count == 2
-    assert data["humanized_text"] == "Second pass text."
+    assert mock.await_count == 3
+    assert data["humanized_text"] == "Plain version here."
+    assert data["after_check"]["overall_score"] == 20.0
+    assert any("'plain' voice kept" in n for n in data["notes"])
+
+
+def test_choppy_candidate_loses_to_slightly_higher_readable_one(server_key, fake_detector):
+    choppy = "Gravel lot. Old farm. A porch. Peas. We sat on the hood and ate in silence."
+    smooth = "We pulled into a gravel lot at an old farmstead and sat on the hood eating in silence."
+    fake_detector.by_marker = {"fast-paced": 0.9, "Gravel lot": 0.15, "We pulled": 0.25}
+    mock = _sequenced(choppy, smooth, smooth)
+    with patch("httpx.AsyncClient.post", new=mock):
+        data = client.post("/api/humanize", json={"text": SAMPLE_TEXT}).json()
+    assert data["humanized_text"] == smooth
+
+
+def test_truncated_candidate_is_skipped_when_others_are_complete(server_key, fake_detector):
+    fake_detector.by_marker = {"fast-paced": 0.9, "Cut off": 0.1, "Complete": 0.3}
+    mock = _sequenced(_deepseek_response(content="Cut off text", finish_reason="length"), "Complete one.", "Complete two.")
+    with patch("httpx.AsyncClient.post", new=mock):
+        data = client.post("/api/humanize", json={"text": SAMPLE_TEXT}).json()
+    assert data["humanized_text"].startswith("Complete")
+    assert not any("too long" in n for n in data["notes"])
+
+
+def test_one_failed_candidate_does_not_fail_the_request(server_key, fake_detector):
+    fake_detector.by_marker = {"fast-paced": 0.9, "Good": 0.2}
+    mock = _sequenced(_deepseek_response(status=500), "Good one.", "Good two.")
+    with patch("httpx.AsyncClient.post", new=mock):
+        response = client.post("/api/humanize", json={"text": SAMPLE_TEXT})
+    assert response.status_code == 200
+    assert response.json()["humanized_text"].startswith("Good")
+
+
+def test_still_flagged_result_gets_targeted_refinement(server_key, fake_detector):
+    fake_detector.by_marker = {"fast-paced": 0.9, "Candidate": 0.8, "Refined": 0.3}
+    mock = _sequenced("Candidate A.", "Candidate B.", "Candidate C.", "Refined text.")
+    with patch("httpx.AsyncClient.post", new=mock):
+        data = client.post("/api/humanize", json={"text": SAMPLE_TEXT}).json()
+    assert mock.await_count == 4
+    refine_call = mock.call_args_list[3].kwargs["json"]["messages"][1]["content"]
+    assert "Rewrite ONLY those passages" in refine_call
+    assert "Candidate A." in refine_call  # refines the best draft, not the original
+    assert data["humanized_text"] == "Refined text."
     assert data["after_check"]["overall_score"] == 30.0
     assert any("80% → 30%" in n for n in data["notes"])
 
 
-def test_worse_retry_never_replaces_better_rewrite(server_key, fake_detector):
-    fake_detector.by_marker = {"fast-paced": 0.9, "First pass": 0.5, "Second pass": 0.9, "Third pass": 0.9}
-    mock = _sequenced("First pass text.", "Second pass text.", "Third pass text.")
+def test_worse_refinement_never_replaces_better_draft(server_key, fake_detector):
+    fake_detector.by_marker = {"fast-paced": 0.9, "Candidate": 0.5, "Worse": 0.9}
+    mock = _sequenced("Candidate A.", "Candidate B.", "Candidate C.", "Worse one.", "Worse two.")
     with patch("httpx.AsyncClient.post", new=mock):
         data = client.post("/api/humanize", json={"text": SAMPLE_TEXT}).json()
-    assert mock.await_count == 3  # first pass + MAX_REFINEMENTS
-    assert data["humanized_text"] == "First pass text."
+    assert mock.await_count == 5  # 3 candidates + MAX_REFINEMENTS
+    assert data["humanized_text"] == "Candidate A."
 
 
-def test_refinement_failure_keeps_first_rewrite(server_key, fake_detector):
+def test_refinement_failure_keeps_best_draft(server_key, fake_detector):
     fake_detector.prob = 0.8
-    mock = AsyncMock(side_effect=[_deepseek_response(content="First pass text."), _deepseek_response(status=429)])
+    mock = _sequenced("Candidate A.", "Candidate B.", "Candidate C.", _deepseek_response(status=429))
     with patch("httpx.AsyncClient.post", new=mock):
         response = client.post("/api/humanize", json={"text": SAMPLE_TEXT})
     assert response.status_code == 200
-    assert response.json()["humanized_text"] == "First pass text."
+    assert response.json()["humanized_text"].startswith("Candidate")
+
+
+def test_choppiness_penalty():
+    from app.services.humanizer import choppiness_penalty
+
+    assert choppiness_penalty("One. Two. Three. Four words here now. Five.") > 50
+    assert choppiness_penalty("This is a normal sentence of some length. So is this one, more or less. And here is a third one. Fine.") == 0.0
+    assert choppiness_penalty("Short. Also short.") == 0.0  # too few sentences to judge
