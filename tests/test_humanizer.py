@@ -98,3 +98,36 @@ def test_empty_rewrite_is_an_error(server_key):
     with patch("httpx.AsyncClient.post", new=AsyncMock(return_value=_deepseek_response(content="   "))):
         response = client.post("/api/humanize", json={"text": SAMPLE_TEXT})
     assert response.status_code == 502
+
+
+def _sequenced(*contents: str):
+    return AsyncMock(side_effect=[_deepseek_response(content=c) for c in contents])
+
+
+def test_still_flagged_rewrite_is_retried_and_best_version_wins(server_key, fake_detector):
+    fake_detector.by_marker = {"fast-paced": 0.9, "First pass": 0.8, "Second pass": 0.3}
+    mock = _sequenced("First pass text.", "Second pass text.")
+    with patch("httpx.AsyncClient.post", new=mock):
+        data = client.post("/api/humanize", json={"text": SAMPLE_TEXT}).json()
+    assert mock.await_count == 2
+    assert data["humanized_text"] == "Second pass text."
+    assert data["after_check"]["overall_score"] == 30.0
+    assert any("80% → 30%" in n for n in data["notes"])
+
+
+def test_worse_retry_never_replaces_better_rewrite(server_key, fake_detector):
+    fake_detector.by_marker = {"fast-paced": 0.9, "First pass": 0.5, "Second pass": 0.9, "Third pass": 0.9}
+    mock = _sequenced("First pass text.", "Second pass text.", "Third pass text.")
+    with patch("httpx.AsyncClient.post", new=mock):
+        data = client.post("/api/humanize", json={"text": SAMPLE_TEXT}).json()
+    assert mock.await_count == 3  # first pass + MAX_REFINEMENTS
+    assert data["humanized_text"] == "First pass text."
+
+
+def test_refinement_failure_keeps_first_rewrite(server_key, fake_detector):
+    fake_detector.prob = 0.8
+    mock = AsyncMock(side_effect=[_deepseek_response(content="First pass text."), _deepseek_response(status=429)])
+    with patch("httpx.AsyncClient.post", new=mock):
+        response = client.post("/api/humanize", json={"text": SAMPLE_TEXT})
+    assert response.status_code == 200
+    assert response.json()["humanized_text"] == "First pass text."

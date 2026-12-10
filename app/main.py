@@ -30,7 +30,7 @@ from app.security import (
 from app.services.analytics import analytics_service
 from app.services.checker import analyze_text
 from app.services.detector import DetectorUnavailable, detector
-from app.services.humanizer import humanize, is_humanizer_enabled
+from app.services.humanizer import humanize_until_clear, is_humanizer_enabled
 from app.services.plagiarism import check_plagiarism, is_web_search_enabled
 
 settings = get_settings()
@@ -139,8 +139,12 @@ async def humanize_text(request: Request, payload: HumanizeRequest, background: 
     if not is_humanizer_enabled():
         raise HTTPException(status_code=503, detail="The humanizer isn't enabled on this server yet.")
     before_check = await run_in_threadpool(analyze_text, payload.text)
-    rewritten, notes = await humanize(payload.text, tone=payload.tone, strength=payload.strength)
-    after_check = await run_in_threadpool(analyze_text, rewritten)
+    rewritten, notes, after_check = await humanize_until_clear(
+        payload.text,
+        tone=payload.tone,
+        strength=payload.strength,
+        analyze=lambda candidate: run_in_threadpool(analyze_text, candidate),
+    )
     background.add_task(
         analytics_service.record_event,
         "humanize",
