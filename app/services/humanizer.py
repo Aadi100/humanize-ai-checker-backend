@@ -104,6 +104,11 @@ def _system_prompt(tone: Tone, strength: Strength, voice: str = "") -> str:
         "- Avoid habits that mark machine writing: em dashes, semicolons, 'not X but Y' contrasts, tidy "
         "lists of three, balanced paired clauses, and a neat summing-up line at the end of a paragraph. "
         "If the original ends on a moral or takeaway, keep the idea but state it flatly, without a flourish.\n"
+        "- Do not repeat a distinctive word or phrase within one sentence or in two neighbouring sentences; "
+        "use a different word or restructure.\n"
+        "- When the original lists several items or measures, keep them all but do not present them as one "
+        "neat series; spread them across the sentence or into two sentences the way a person explaining "
+        "would.\n"
         "- Write in the same person and point of view as the original.\n"
         "- Output only the rewritten text, with no introduction, notes, quotation marks or markdown fences."
     )
