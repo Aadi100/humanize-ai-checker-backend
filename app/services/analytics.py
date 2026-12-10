@@ -1,5 +1,6 @@
 import hashlib
 import hmac
+import logging
 import secrets
 import time
 from datetime import datetime, timedelta, timezone
@@ -10,6 +11,8 @@ from pymongo import ASCENDING, MongoClient
 from pymongo.errors import PyMongoError
 from app.config import get_settings
 from app.schemas import DailyStatsPoint, StatsResponse
+
+logger = logging.getLogger("humanizer.analytics")
 
 EventType = Literal["visit", "check", "humanize", "plagiarism"]
 
@@ -80,8 +83,15 @@ class AnalyticsService:
             self._client = client
             self._collection = collection
             self._contacts = contacts
-        except PyMongoError:
+            logger.info("Analytics connected to MongoDB database %r as site %r.", settings.mongodb_db_name, self._site)
+        except PyMongoError as exc:
             # Keep app functional even if MongoDB is stopped; don't retry on every request.
+            # PyMongo error messages name the host but never the password.
+            logger.warning(
+                "Analytics MongoDB connection failed (%s: %s); analytics are off until the next retry.",
+                type(exc).__name__,
+                str(exc)[:300],
+            )
             if client is not None:
                 client.close()
             self._client = None
