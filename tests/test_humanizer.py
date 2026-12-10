@@ -130,7 +130,7 @@ def test_choppy_candidate_loses_to_slightly_higher_readable_one(server_key, fake
 
 
 def test_truncated_candidate_is_skipped_when_others_are_complete(server_key, fake_detector):
-    fake_detector.by_marker = {"fast-paced": 0.9, "Cut off": 0.1, "Complete": 0.3}
+    fake_detector.by_marker = {"fast-paced": 0.9, "Cut off": 0.1, "Complete": 0.25}
     mock = _sequenced(_deepseek_response(content="Cut off text", finish_reason="length"), "Complete one.", "Complete two.")
     with patch("httpx.AsyncClient.post", new=mock):
         data = client.post("/api/humanize", json={"text": SAMPLE_TEXT}).json()
@@ -148,7 +148,7 @@ def test_one_failed_candidate_does_not_fail_the_request(server_key, fake_detecto
 
 
 def test_still_flagged_result_gets_targeted_refinement(server_key, fake_detector):
-    fake_detector.by_marker = {"fast-paced": 0.9, "Candidate": 0.8, "Refined": 0.3}
+    fake_detector.by_marker = {"fast-paced": 0.9, "Candidate": 0.8, "Refined": 0.25}
     mock = _sequenced("Candidate A.", "Candidate B.", "Candidate C.", "Refined text.")
     with patch("httpx.AsyncClient.post", new=mock):
         data = client.post("/api/humanize", json={"text": SAMPLE_TEXT}).json()
@@ -157,16 +157,16 @@ def test_still_flagged_result_gets_targeted_refinement(server_key, fake_detector
     assert "Rewrite ONLY those passages" in refine_call
     assert "Candidate A." in refine_call  # refines the best draft, not the original
     assert data["humanized_text"] == "Refined text."
-    assert data["after_check"]["overall_score"] == 30.0
-    assert any("80% → 30%" in n for n in data["notes"])
+    assert data["after_check"]["overall_score"] == 25.0
+    assert any("80% → 25%" in n for n in data["notes"])
 
 
 def test_worse_refinement_never_replaces_better_draft(server_key, fake_detector):
     fake_detector.by_marker = {"fast-paced": 0.9, "Candidate": 0.5, "Worse": 0.9}
-    mock = _sequenced("Candidate A.", "Candidate B.", "Candidate C.", "Worse one.", "Worse two.")
+    mock = _sequenced("Candidate A.", "Candidate B.", "Candidate C.", "Worse one.", "Worse two.", "Worse three.")
     with patch("httpx.AsyncClient.post", new=mock):
         data = client.post("/api/humanize", json={"text": SAMPLE_TEXT}).json()
-    assert mock.await_count == 5  # 3 candidates + MAX_REFINEMENTS
+    assert mock.await_count == 6  # 3 candidates + MAX_REFINEMENTS
     assert data["humanized_text"] == "Candidate A."
 
 

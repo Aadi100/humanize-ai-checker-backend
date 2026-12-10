@@ -27,7 +27,8 @@ Strength = Literal["light", "medium", "strong"]
 
 REQUEST_TIMEOUT_SECONDS = 120.0
 MAX_OUTPUT_TOKENS = 8000  # DeepSeek chat output limit; 15k characters of input is ~4k tokens
-MAX_REFINEMENTS = 2          # targeted passes when the best candidate still reads as AI
+MAX_REFINEMENTS = 3          # targeted passes while the best candidate scores above TARGET_SCORE
+TARGET_SCORE = 30.0          # keep refining until the detector score falls below this (or passes run out)
 TIME_BUDGET_SECONDS = 110.0  # stop refining before the reverse proxy's 180 s limit
 FRAGMENT_WORDS = 5           # sentences this short count as fragments for the readability penalty
 FRAGMENT_ALLOWANCE = 0.25    # share of fragments tolerated before the penalty starts
@@ -232,7 +233,7 @@ async def humanize_until_clear(
     first_score = best_check.overall_score
 
     refinements = 0
-    while best_check.overall_score >= MEDIUM and refinements < MAX_REFINEMENTS:
+    while best_check.overall_score >= TARGET_SCORE and refinements < MAX_REFINEMENTS:
         if time.monotonic() - started > TIME_BUDGET_SECONDS:
             break
         try:
