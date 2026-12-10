@@ -27,10 +27,13 @@ def _settings(key: str):
     )()
 
 
-def _deepseek_response(status: int = 200, content: str = REWRITE, finish_reason: str = "stop"):
+def _deepseek_response(status: int = 200, content: str = REWRITE, finish_reason: str = "stop", tokens=(100, 40)):
     resp = MagicMock()
     resp.status_code = status
-    resp.json = lambda: {"choices": [{"message": {"content": content}, "finish_reason": finish_reason}]}
+    resp.json = lambda: {
+        "choices": [{"message": {"content": content}, "finish_reason": finish_reason}],
+        "usage": {"prompt_tokens": tokens[0], "completion_tokens": tokens[1], "total_tokens": sum(tokens)},
+    }
     return resp
 
 
@@ -185,3 +188,16 @@ def test_choppiness_penalty():
     assert choppiness_penalty("One. Two. Three. Four words here now. Five.") > 50
     assert choppiness_penalty("This is a normal sentence of some length. So is this one, more or less. And here is a third one. Fine.") == 0.0
     assert choppiness_penalty("Short. Also short.") == 0.0  # too few sentences to judge
+
+
+def test_token_usage_is_summed_over_every_call_and_recorded(server_key, fake_detector, monkeypatch):
+    record = AsyncMock(return_value=True)
+    monkeypatch.setattr("app.main.analytics_service.record_event", record)
+    fake_detector.by_marker = {"fast-paced": 0.9, "Candidate": 0.8, "Refined": 0.2}
+    mock = _sequenced("Candidate A.", "Candidate B.", "Candidate C.", "Refined text.")
+    with patch("httpx.AsyncClient.post", new=mock):
+        assert client.post("/api/humanize", json={"text": SAMPLE_TEXT}).status_code == 200
+    kwargs = record.await_args.kwargs
+    assert kwargs["tokens_in"] == 400   # 4 calls x 100 prompt tokens
+    assert kwargs["tokens_out"] == 160  # 4 calls x 40 completion tokens
+    assert kwargs["api_calls"] == 4

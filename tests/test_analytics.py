@@ -38,6 +38,9 @@ async def test_record_event_stores_no_user_text_or_raw_ip():
         word_count=42,
         before_score=91.0,
         after_score=31.0,
+        tokens_in=1200,
+        tokens_out=450,
+        api_calls=4,
     )
     assert ok is True
     assert len(inserted_docs) == 1
@@ -45,6 +48,7 @@ async def test_record_event_stores_no_user_text_or_raw_ip():
     assert doc["event_type"] == "humanize"
     assert doc["mode"] == "fast"
     assert doc["word_count"] == 42
+    assert (doc["tokens_in"], doc["tokens_out"], doc["api_calls"]) == (1200, 450, 4)
     assert "198.51.100.7" not in str(doc)
     assert "text" not in doc
 

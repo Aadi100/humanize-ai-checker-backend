@@ -122,6 +122,9 @@ class AnalyticsService:
         word_count: int | None = None,
         before_score: float | None = None,
         after_score: float | None = None,
+        tokens_in: int | None = None,
+        tokens_out: int | None = None,
+        api_calls: int | None = None,
     ) -> bool:
         collection = self._ensure_collection_sync()
         if collection is None:
@@ -138,6 +141,10 @@ class AnalyticsService:
             "word_count": word_count,
             "before_score": before_score,
             "after_score": after_score,
+            # DeepSeek token usage for humanize events (prompt + completion, summed over all calls).
+            "tokens_in": tokens_in,
+            "tokens_out": tokens_out,
+            "api_calls": api_calls,
             "created_at": now,
         }
         try:
@@ -187,6 +194,23 @@ class AnalyticsService:
                 if isinstance(doc["_id"], str):
                     mode_breakdown[doc["_id"]] = doc["count"]
 
+            tokens_in_total = 0
+            tokens_out_total = 0
+            for doc in collection.aggregate(
+                [
+                    only_this_site({"event_type": "humanize"}),
+                    {
+                        "$group": {
+                            "_id": None,
+                            "tokens_in": {"$sum": {"$ifNull": ["$tokens_in", 0]}},
+                            "tokens_out": {"$sum": {"$ifNull": ["$tokens_out", 0]}},
+                        }
+                    },
+                ]
+            ):
+                tokens_in_total = int(doc.get("tokens_in") or 0)
+                tokens_out_total = int(doc.get("tokens_out") or 0)
+
             avg_reduction: float | None = None
             for doc in collection.aggregate(
                 [
@@ -216,6 +240,8 @@ class AnalyticsService:
                     checks=doc["checks"],
                     humanizes=doc["humanizes"],
                     plagiarism_checks=doc.get("plagiarism_checks", 0),
+                    tokens_in=int(doc.get("tokens_in") or 0),
+                    tokens_out=int(doc.get("tokens_out") or 0),
                 )
                 for doc in collection.aggregate(
                     [
@@ -230,6 +256,8 @@ class AnalyticsService:
                                     "$sum": {"$cond": [{"$eq": ["$event_type", "plagiarism"]}, 1, 0]}
                                 },
                                 "visitors": {"$addToSet": "$visitor_hash"},
+                                "tokens_in": {"$sum": {"$ifNull": ["$tokens_in", 0]}},
+                                "tokens_out": {"$sum": {"$ifNull": ["$tokens_out", 0]}},
                             }
                         },
                         {"$sort": {"_id": 1}},
@@ -249,6 +277,8 @@ class AnalyticsService:
             total_plagiarism_checks=counts_by_type.get("plagiarism", 0),
             mode_breakdown=mode_breakdown,
             avg_score_reduction=avg_reduction,
+            tokens_in_total=tokens_in_total,
+            tokens_out_total=tokens_out_total,
             daily_series=daily_series,
         )
 
@@ -290,6 +320,9 @@ class AnalyticsService:
         word_count: int | None = None,
         before_score: float | None = None,
         after_score: float | None = None,
+        tokens_in: int | None = None,
+        tokens_out: int | None = None,
+        api_calls: int | None = None,
     ) -> bool:
         """Persist an anonymous event without storing user text or raw IP addresses."""
         return await run_in_threadpool(
@@ -302,6 +335,9 @@ class AnalyticsService:
             word_count=word_count,
             before_score=before_score,
             after_score=after_score,
+            tokens_in=tokens_in,
+            tokens_out=tokens_out,
+            api_calls=api_calls,
         )
 
     async def get_stats(self, days: int = 14) -> StatsResponse:

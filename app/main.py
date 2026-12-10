@@ -145,7 +145,7 @@ async def humanize_text(request: Request, payload: HumanizeRequest, background: 
     if not is_humanizer_enabled():
         raise HTTPException(status_code=503, detail="The humanizer isn't enabled on this server yet.")
     before_check = await run_in_threadpool(analyze_text, payload.text)
-    rewritten, notes, after_check = await humanize_until_clear(
+    rewritten, notes, after_check, usage = await humanize_until_clear(
         payload.text,
         tone=payload.tone,
         strength=payload.strength,
@@ -161,6 +161,9 @@ async def humanize_text(request: Request, payload: HumanizeRequest, background: 
         word_count=before_check.metrics.word_count,
         before_score=before_check.overall_score,
         after_score=after_check.overall_score,
+        tokens_in=usage.tokens_in,
+        tokens_out=usage.tokens_out,
+        api_calls=usage.api_calls,
     )
     return HumanizeResponse(
         humanized_text=rewritten,

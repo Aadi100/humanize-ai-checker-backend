@@ -76,6 +76,8 @@ class DailyStatsPoint(BaseModel):
     checks: int
     humanizes: int
     plagiarism_checks: int = 0
+    tokens_in: int = 0
+    tokens_out: int = 0
 
 
 class StatsResponse(BaseModel):
@@ -88,6 +90,8 @@ class StatsResponse(BaseModel):
     total_plagiarism_checks: int = 0
     mode_breakdown: dict[str, int]
     avg_score_reduction: float | None
+    tokens_in_total: int = 0   # DeepSeek prompt tokens spent on humanize requests
+    tokens_out_total: int = 0  # DeepSeek completion tokens
     daily_series: list[DailyStatsPoint]
 
 

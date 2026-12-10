@@ -12,6 +12,7 @@ import asyncio
 import re
 import time
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from typing import Literal
 
 import httpx
@@ -81,6 +82,21 @@ _VOICES: list[tuple[str, str]] = [
 ]
 
 
+@dataclass
+class TokenUsage:
+    """DeepSeek tokens spent on one humanize request, summed over every API call it made."""
+
+    tokens_in: int = 0
+    tokens_out: int = 0
+    api_calls: int = 0
+
+    def add(self, usage: dict | None) -> None:
+        self.api_calls += 1
+        if isinstance(usage, dict):
+            self.tokens_in += int(usage.get("prompt_tokens") or 0)
+            self.tokens_out += int(usage.get("completion_tokens") or 0)
+
+
 def is_humanizer_enabled() -> bool:
     return bool(get_settings().deepseek_api_key.get_secret_value().strip())
 
@@ -114,7 +130,8 @@ def _system_prompt(tone: Tone, strength: Strength, voice: str = "") -> str:
     )
 
 
-async def _chat(messages: list[dict], temperature: float) -> tuple[str, str | None]:
+async def _chat(messages: list[dict], temperature: float, usage: TokenUsage) -> tuple[str, str | None]:
+    """One chat completion. Token usage from the response is added to `usage`."""
     settings = get_settings()
     api_key = validate_api_key(settings.deepseek_api_key.get_secret_value())
     if not api_key:
@@ -151,6 +168,7 @@ async def _chat(messages: list[dict], temperature: float) -> tuple[str, str | No
         content = choice["message"]["content"].strip()
     except (ValueError, KeyError, IndexError, TypeError, AttributeError) as exc:
         raise HTTPException(status_code=502, detail="The rewriting service sent an unexpected response.") from exc
+    usage.add(data.get("usage") if isinstance(data, dict) else None)
 
     if not content:
         raise HTTPException(status_code=502, detail="The rewriting service returned an empty result.")
@@ -191,7 +209,9 @@ def _refinement_message(draft: str, check: CheckResponse) -> str:
     )
 
 
-async def humanize(text: str, tone: Tone, strength: Strength, voice: str = "") -> tuple[str, str | None]:
+async def humanize(
+    text: str, tone: Tone, strength: Strength, voice: str = "", usage: TokenUsage | None = None
+) -> tuple[str, str | None]:
     """One rewrite pass; returns the text and the API's finish reason."""
     return await _chat(
         [
@@ -199,6 +219,7 @@ async def humanize(text: str, tone: Tone, strength: Strength, voice: str = "") -
             {"role": "user", "content": text},
         ],
         _TEMPERATURE[strength],
+        usage if usage is not None else TokenUsage(),
     )
 
 
@@ -207,14 +228,16 @@ async def humanize_until_clear(
     tone: Tone,
     strength: Strength,
     analyze: Callable[[str], Awaitable[CheckResponse]],
-) -> tuple[str, list[str], CheckResponse]:
+) -> tuple[str, list[str], CheckResponse, TokenUsage]:
     """Generate candidate rewrites in different voices, keep the one the detector rates lowest (after
-    a readability penalty), then refine its flagged passages while the score stays high."""
+    a readability penalty), then refine its flagged passages while the score stays high.
+    Returns the text, notes, its detector check and the total DeepSeek token usage."""
     settings = get_settings()
     started = time.monotonic()
+    usage = TokenUsage()
 
     results = await asyncio.gather(
-        *(humanize(text, tone, strength, voice) for _, voice in _VOICES), return_exceptions=True
+        *(humanize(text, tone, strength, voice, usage) for _, voice in _VOICES), return_exceptions=True
     )
     candidates: list[tuple[str, str, str | None]] = [
         (name, r[0], r[1]) for (name, _), r in zip(_VOICES, results) if not isinstance(r, BaseException)
@@ -248,6 +271,7 @@ async def humanize_until_clear(
                     {"role": "user", "content": _refinement_message(best_text, best_check)},
                 ],
                 _TEMPERATURE["strong"],
+                usage,
             )
         except HTTPException:
             break  # keep the best version so far
@@ -269,4 +293,4 @@ async def humanize_until_clear(
         )
     if truncated:
         notes.append("The text was too long to rewrite completely; the end may be missing.")
-    return best_text, notes, best_check
+    return best_text, notes, best_check, usage
