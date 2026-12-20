@@ -76,7 +76,7 @@ async def humanize_report(ai: dict[str, str], combos: list[tuple[str, str]], lim
         for name in names:
             started = time.monotonic()
             try:
-                _, _, before, after, usage = await humanize_until_clear(
+                output, notes, before, after, usage = await humanize_until_clear(
                     ai[name],
                     tone,
                     strength,
@@ -96,6 +96,8 @@ async def humanize_report(ai: dict[str, str], combos: list[tuple[str, str]], lim
                 "seconds": round(time.monotonic() - started, 1),
                 "tokens_in": usage.tokens_in,
                 "tokens_out": usage.tokens_out,
+                "output": output,  # kept so a poor score can be read, not just counted (results/ is git-ignored)
+                "notes": notes,
             }
             rows.append(row)
             print(

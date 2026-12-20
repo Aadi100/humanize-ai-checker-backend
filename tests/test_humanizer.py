@@ -152,12 +152,12 @@ def test_one_failed_candidate_does_not_fail_the_request(server_key, fake_detecto
 
 
 def test_still_flagged_result_gets_targeted_refinement(server_key, fake_detector):
-    fake_detector.by_marker = {"fast-paced": 0.9, "Candidate": 0.8, "Refined": 0.25}
-    mock = _sequenced("Candidate A.", "Candidate B.", "Candidate C.", "Refined text.")
+    fake_detector.by_marker = {"fast-paced": 0.9, "Candidate": 0.8, "Second": 0.85, "Refined": 0.25}
+    mock = _sequenced("Candidate A.", "Candidate B.", "Candidate C.", "Second A.", "Second B.", "Second C.", "Refined text.")
     with patch("httpx.AsyncClient.post", new=mock):
         data = client.post("/api/humanize", json={"text": SAMPLE_TEXT}).json()
-    assert mock.await_count == 4
-    refine_call = mock.call_args_list[3].kwargs["json"]["messages"][1]["content"]
+    assert mock.await_count == 7  # 3 candidates + 3 from the second batch + 1 refinement
+    refine_call = mock.call_args_list[6].kwargs["json"]["messages"][1]["content"]
     assert "Rewrite ONLY those passages" in refine_call
     assert "Candidate A." in refine_call  # refines the best draft, not the original
     assert data["humanized_text"] == "Refined text."
@@ -166,17 +166,17 @@ def test_still_flagged_result_gets_targeted_refinement(server_key, fake_detector
 
 
 def test_worse_refinement_never_replaces_better_draft(server_key, fake_detector):
-    fake_detector.by_marker = {"fast-paced": 0.9, "Candidate": 0.5, "Worse": 0.9}
-    mock = _sequenced("Candidate A.", "Candidate B.", "Candidate C.", "Worse one.", "Worse two.", "Worse three.")
+    fake_detector.by_marker = {"fast-paced": 0.9, "Candidate": 0.5, "Second": 0.9, "Worse": 0.9}
+    mock = _sequenced("Candidate A.", "Candidate B.", "Candidate C.", "Second A.", "Second B.", "Second C.", "Worse one.", "Worse two.")
     with patch("httpx.AsyncClient.post", new=mock):
         data = client.post("/api/humanize", json={"text": SAMPLE_TEXT}).json()
-    assert mock.await_count == 6  # 3 candidates + MAX_REFINEMENTS
+    assert mock.await_count == 8  # 3 candidates + 3 second-batch + MAX_REFINEMENTS
     assert data["humanized_text"] == "Candidate A."
 
 
 def test_refinement_failure_keeps_best_draft(server_key, fake_detector):
     fake_detector.prob = 0.8
-    mock = _sequenced("Candidate A.", "Candidate B.", "Candidate C.", _deepseek_response(status=429))
+    mock = _sequenced("Candidate A.", "Candidate B.", "Candidate C.", "Second A.", "Second B.", "Second C.", _deepseek_response(status=429))
     with patch("httpx.AsyncClient.post", new=mock):
         response = client.post("/api/humanize", json={"text": SAMPLE_TEXT})
     assert response.status_code == 200
@@ -194,14 +194,14 @@ def test_choppiness_penalty():
 def test_token_usage_is_summed_over_every_call_and_recorded(server_key, fake_detector, monkeypatch):
     record = AsyncMock(return_value=True)
     monkeypatch.setattr("app.main.analytics_service.record_event", record)
-    fake_detector.by_marker = {"fast-paced": 0.9, "Candidate": 0.8, "Refined": 0.2}
-    mock = _sequenced("Candidate A.", "Candidate B.", "Candidate C.", "Refined text.")
+    fake_detector.by_marker = {"fast-paced": 0.9, "Candidate": 0.8, "Second": 0.85, "Refined": 0.2}
+    mock = _sequenced("Candidate A.", "Candidate B.", "Candidate C.", "Second A.", "Second B.", "Second C.", "Refined text.")
     with patch("httpx.AsyncClient.post", new=mock):
         assert client.post("/api/humanize", json={"text": SAMPLE_TEXT}).status_code == 200
     kwargs = record.await_args.kwargs
-    assert kwargs["tokens_in"] == 400   # 4 calls x 100 prompt tokens
-    assert kwargs["tokens_out"] == 160  # 4 calls x 40 completion tokens
-    assert kwargs["api_calls"] == 4
+    assert kwargs["tokens_in"] == 700   # 7 calls x 100 prompt tokens
+    assert kwargs["tokens_out"] == 280  # 7 calls x 40 completion tokens
+    assert kwargs["api_calls"] == 7
 
 
 # --- speed: early accept, overlap -------------------------------------------------------------
@@ -298,19 +298,19 @@ def _events(response):
 
 
 def test_humanize_stream_reports_each_stage_then_the_result(server_key, fake_detector):
-    fake_detector.by_marker = {"fast-paced": 0.9, "Candidate": 0.8, "Refined": 0.25}
-    mock = _sequenced("Candidate A.", "Candidate B.", "Candidate C.", "Refined text.")
+    fake_detector.by_marker = {"fast-paced": 0.9, "Candidate": 0.8, "Second": 0.85, "Refined": 0.25}
+    mock = _sequenced("Candidate A.", "Candidate B.", "Candidate C.", "Second A.", "Second B.", "Second C.", "Refined text.")
     with patch("httpx.AsyncClient.post", new=mock):
         events = _events(client.post("/api/humanize/stream", json={"text": SAMPLE_TEXT}))
     stages = [e["stage"] for e in events if e["type"] == "progress"]
-    for expected in ("writing", "candidate_written", "candidate_scored", "picked", "analyzing_winner", "refining", "refined"):
+    for expected in ("writing", "writing_more", "candidate_written", "candidate_scored", "picked", "analyzing_winner", "refining", "refined"):
         assert expected in stages, expected
     assert stages.index("writing") < stages.index("picked") < stages.index("refining")
     assert "original_scored" in stages
     picked = next(e for e in events if e.get("stage") == "picked")
-    assert picked["total"] == 3 and picked["skipped"] == 0
+    assert picked["total"] == 6 and picked["skipped"] == 0  # both batches were written
     scored = [e for e in events if e.get("stage") == "candidate_scored"]
-    assert [e["done"] for e in scored] == [1, 2, 3]
+    assert [e["done"] for e in scored] == [1, 2, 3, 4, 5, 6]
     refined = next(e for e in events if e.get("stage") == "refined")
     assert refined["kept"] is True and refined["score"] == 25.0
     result = events[-1]
@@ -341,3 +341,25 @@ def test_humanize_stream_refuses_up_front_while_the_detector_is_loading(server_k
     assert response.status_code == 503
     assert response.headers["retry-after"] == "30"
     assert mock_post.await_count == 0  # no rewrite credit spent when the result couldn't be checked
+
+
+def test_second_batch_is_written_from_the_original_and_can_win(server_key, fake_detector):
+    fake_detector.by_marker = {"fast-paced": 0.9, "Candidate": 0.8, "Fresh": 0.1}
+    mock = _sequenced("Candidate A.", "Candidate B.", "Candidate C.", "Fresh draft.", "Fresh two.", "Fresh three.")
+    with patch("httpx.AsyncClient.post", new=mock):
+        data = client.post("/api/humanize", json={"text": SAMPLE_TEXT}).json()
+    second = [c.kwargs["json"]["messages"] for c in mock.call_args_list[3:6]]
+    assert all(m[1]["content"] == SAMPLE_TEXT for m in second)  # from the source, not from a draft
+    first = [c.kwargs["json"]["messages"][0]["content"] for c in mock.call_args_list[:3]]
+    assert len({m[0]["content"] for m in second}) == 3  # three different voices
+    assert not {m[0]["content"] for m in second} & set(first)  # none repeated from the first batch
+    assert data["humanized_text"].startswith("Fresh")
+    assert data["after_check"]["overall_score"] <= 20.0
+
+
+def test_no_second_batch_when_the_first_is_already_good(server_key, fake_detector):
+    fake_detector.by_marker = {"fast-paced": 0.9, "Candidate": 0.2}
+    mock = _sequenced("Candidate A.", "Candidate B.", "Candidate C.")
+    with patch("httpx.AsyncClient.post", new=mock):
+        client.post("/api/humanize", json={"text": SAMPLE_TEXT})
+    assert mock.await_count == 3

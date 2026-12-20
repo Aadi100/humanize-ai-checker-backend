@@ -34,7 +34,8 @@ Strength = Literal["light", "medium", "strong"]
 
 REQUEST_TIMEOUT_SECONDS = 120.0
 MAX_OUTPUT_TOKENS = 8000  # DeepSeek chat output limit; 15k characters of input is ~4k tokens
-MAX_REFINEMENTS = 3          # targeted passes while the best candidate scores above TARGET_SCORE
+MAX_REFINEMENTS = 2          # targeted passes while the best candidate scores above TARGET_SCORE
+SECOND_WAVE_BEFORE = 55.0    # a second batch of voices is written only if the first batch ended in time
 TARGET_SCORE = 30.0          # keep refining until the detector score falls below this (or passes run out)
 EARLY_ACCEPT_SCORE = 20.0    # a candidate ranked at or below this is accepted without waiting for the rest
 TIME_BUDGET_SECONDS = 110.0  # stop refining before the reverse proxy's 180 s limit
@@ -85,6 +86,31 @@ _VOICES: list[tuple[str, str]] = [
         "Voice: first-person and a little uneven, like a journal entry. Allow a hedge or an aside such as "
         "'I think', 'honestly' or 'for whatever reason', put one clause in parentheses, and let one "
         "sentence correct or qualify the one before it.",
+    ),
+]
+
+
+# A second batch, written from the original text, used only when none of the first three came out
+# clearly human. Refining a draft that already reads as machine-made keeps its structure, so fresh
+# drafts from the source in new voices are a better use of the remaining time than another polish.
+_VOICES_SECOND_WAVE: list[tuple[str, str]] = [
+    (
+        "blunt",
+        "Voice: blunt and economical, like someone dictating a quick note. Cut every framing phrase, name "
+        "the thing straight away, and let sentence lengths jump: a long one that carries several details, "
+        "then a short one. Use contractions where the tone allows.",
+    ),
+    (
+        "storyteller",
+        "Voice: tell it as a sequence of concrete moments, in the order a person would remember them. "
+        "Begin sentences with the person, place or object rather than the idea. Skip generalisations; "
+        "keep every fact but let one or two sentences wander before they land.",
+    ),
+    (
+        "conversational",
+        "Voice: answer as if explaining it across a table. Ask one short question and answer it, use "
+        "'you' or 'we' if the original allows it, and break one long sentence into two. Keep it "
+        "unpolished: no slogans, no balanced phrases.",
     ),
 ]
 
@@ -265,7 +291,6 @@ async def humanize_until_clear(
     emit = emit or _no_emit
     started = time.monotonic()
     usage = TokenUsage()
-    total = len(_VOICES)
 
     async def check_original() -> CheckResponse:
         # Headline first, per-sentence view second, both as background work: the detector serves
@@ -277,22 +302,26 @@ async def humanize_until_clear(
 
     # The original is checked while DeepSeek is writing, so it costs no extra waiting.
     before_task = asyncio.create_task(check_original())
-    writers = {
-        asyncio.create_task(humanize(text, tone, strength, voice, usage)): name for name, voice in _VOICES
-    }
-    order = list(writers)  # voice order, so candidates that finish together are handled the same way every time
-    pending = set(writers)
+    live: set[asyncio.Task] = set()  # every writer still running, so any exit path can stop them
+    complete: list[tuple[float, float, str, str]] = []  # (rank, headline score, voice, text)
+    truncated: list[tuple[str, str]] = []  # candidates cut off by the length limit
+    errors: list[Exception] = []
+    counts = {"written": 0, "total": 0, "skipped": 0}
 
-    try:
-        emit("writing", total=total)
-        complete: list[tuple[float, float, str, str]] = []  # (rank, headline score, voice, text)
-        truncated: list[tuple[str, str]] = []  # candidates cut off by the length limit
-        errors: list[Exception] = []
-        written = 0
+    async def write_wave(voices: list[tuple[str, str]]) -> bool:
+        """Write one candidate per voice in parallel and score each as it arrives. Returns True when
+        one was good enough (EARLY_ACCEPT_SCORE) that the rest were cancelled."""
+        writers = {
+            asyncio.create_task(humanize(text, tone, strength, voice, usage)): name for name, voice in voices
+        }
+        order = list(writers)  # voice order, so candidates that finish together are handled the same way every time
+        pending = set(writers)
+        live.update(pending)
+        counts["total"] += len(voices)
         early = False
-
         while pending and not early:
             done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+            live.difference_update(done)
             for task in sorted(done, key=order.index):
                 name = writers[task]
                 try:
@@ -301,21 +330,35 @@ async def humanize_until_clear(
                     errors.append(exc)
                     emit("candidate_failed", voice=name)
                     continue
-                written += 1
-                emit("candidate_written", done=written, total=total)
+                counts["written"] += 1
+                emit("candidate_written", done=counts["written"], total=counts["total"])
                 if finish == "length":
                     truncated.append((name, content))
                     continue
                 overall = await quick_score(content)
                 rank = overall + choppiness_penalty(content)
                 complete.append((rank, overall, name, content))
-                emit("candidate_scored", done=len(complete), total=total, score=overall)
+                emit("candidate_scored", done=len(complete), total=counts["total"], score=overall)
                 if rank <= EARLY_ACCEPT_SCORE:
                     early = True
                     break
-
-        skipped = len(pending)  # versions still being written when one was clearly good enough
+        counts["skipped"] += len(pending)  # versions still being written when one was clearly good enough
         await _cancel_all(pending)
+        live.difference_update(pending)
+        return early
+
+    try:
+        emit("writing", total=len(_VOICES))
+        early = await write_wave(_VOICES)
+        if (
+            not early
+            and complete
+            and min(c[0] for c in complete) >= TARGET_SCORE
+            and time.monotonic() - started < SECOND_WAVE_BEFORE
+        ):
+            emit("writing_more", total=counts["total"] + len(_VOICES_SECOND_WAVE))
+            await write_wave(_VOICES_SECOND_WAVE)
+        skipped = counts["skipped"]
 
         # A truncated candidate is only used when every candidate was truncated.
         truncated_only = not complete and bool(truncated)
@@ -327,7 +370,7 @@ async def humanize_until_clear(
             raise errors[0]
 
         _, best_overall, best_name, best_text = min(complete, key=lambda c: c[0])
-        emit("picked", voice=best_name, score=best_overall, tried=len(complete), total=total, skipped=skipped)
+        emit("picked", voice=best_name, score=best_overall, tried=len(complete), total=counts["total"], skipped=skipped)
 
         emit("analyzing_winner")
         best_check = await analyze(best_text)  # reuses the cached headline score; adds the passages
@@ -360,7 +403,7 @@ async def humanize_until_clear(
                 best_text, best_check = refined, await analyze(refined)
             emit("refined", round=refinements, score=refined_overall, kept=kept)
     except BaseException:
-        await _cancel_all([*pending, before_task])
+        await _cancel_all([*live, before_task])
         raise
 
     notes = [
