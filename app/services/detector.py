@@ -5,7 +5,8 @@ RAID benchmark, with mean pooling and a single-logit head. sigmoid(logit) = P(AI
 https://huggingface.co/desklib/ai-text-detector-v1.01
 
 The model loads once per process (about 1.8 GB of RAM) on a background thread at startup.
-Inference is serialised behind a lock so concurrent requests can't multiply memory use.
+Inference is serialised (one batch at a time) so concurrent requests can't multiply memory use.
+Work that decides a result is served before background work, which only uses the gaps.
 """
 
 from __future__ import annotations
@@ -15,6 +16,7 @@ import importlib.util
 import logging
 import os
 import threading
+import time
 import warnings
 from collections import OrderedDict
 from collections.abc import Callable
@@ -77,7 +79,11 @@ class AIDetector:
         self._model: Any = None
         self._load_lock = threading.Lock()
         self._background_started = False
-        self._infer_lock = threading.Lock()
+        # One batch at a time. `_urgent_waiting` lets work that decides a result go before background
+        # work (see _acquire), at batch granularity.
+        self._gate = threading.Condition()
+        self._busy = False
+        self._urgent_waiting = 0
         # The model is deterministic, so a text it has already scored never needs scoring again
         # (e.g. the humanizer's winning version, or "Check AI" on text that was just humanized).
         # Only a SHA-256 of each text is kept, never the text itself.
@@ -121,6 +127,12 @@ class AIDetector:
                     )
                 model.eval()
                 self._tokenizer, self._model = tokenizer, model
+                try:
+                    # The first inference in a fresh process is noticeably slower (kernel set-up).
+                    # Do it now so the first visitor doesn't pay for it. Not cached, never shown.
+                    self._score_uncached(["Warming up the AI detector before the first request."], None)
+                except Exception:  # pragma: no cover - a failed warm-up must never fail the load
+                    logger.warning("AI detector warm-up failed", exc_info=True)
                 self._state = "ready"
                 logger.info("AI detector loaded (%s, %d threads)", settings.hf_detector_model, threads)
             except Exception as exc:  # pragma: no cover - depends on files on disk
@@ -160,14 +172,41 @@ class AIDetector:
         self._ensure_ready()
         return len(self._tokenizer(text, add_special_tokens=False)["input_ids"])
 
+    def _acquire(self, urgent: bool) -> None:
+        """Take the model for one batch. Background callers also wait while any urgent caller is
+        waiting, so they never hold up a result that someone is already waiting for."""
+        deadline = time.monotonic() + BUSY_TIMEOUT_SECONDS
+        with self._gate:
+            if urgent:
+                self._urgent_waiting += 1
+            try:
+                while self._busy or (not urgent and self._urgent_waiting > 0):
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise DetectorUnavailable("The AI detector is busy right now. Please try again in a moment.")
+                    self._gate.wait(remaining)
+                self._busy = True
+            finally:
+                if urgent:
+                    self._urgent_waiting -= 1
+
+    def _release(self) -> None:
+        with self._gate:
+            self._busy = False
+            self._gate.notify_all()
+
     def probabilities(
-        self, texts: list[str], progress: Callable[[int, int], None] | None = None
+        self,
+        texts: list[str],
+        progress: Callable[[int, int], None] | None = None,
+        background: bool = False,
     ) -> list[float]:
         """P(AI-generated) for each text, 0..1. Texts longer than the model window are truncated,
         so callers should pass chunks of at most ~700 tokens.
 
         Texts scored before are answered from the cache. `progress(done, total)` is called after
-        each model batch, with counts over the texts that actually need the model."""
+        each model batch, with counts over the texts that actually need the model. `background=True`
+        marks work nobody is waiting on yet; it yields to everything else between batches."""
         self._ensure_ready()
         if not texts:
             return []
@@ -186,7 +225,7 @@ class AIDetector:
                 todo[key] = text
 
         if todo:
-            scored = self._score_uncached(list(todo.values()), progress)
+            scored = self._score_uncached(list(todo.values()), progress, background)
             with self._cache_lock:
                 for key, prob in zip(todo, scored):
                     self._score_cache[key] = prob
@@ -197,37 +236,39 @@ class AIDetector:
         return [known[key] for key in keys]
 
     def _score_uncached(
-        self, texts: list[str], progress: Callable[[int, int], None] | None
+        self,
+        texts: list[str],
+        progress: Callable[[int, int], None] | None,
+        background: bool = False,
     ) -> list[float]:
         import torch
 
-        if not self._infer_lock.acquire(timeout=BUSY_TIMEOUT_SECONDS):
-            raise DetectorUnavailable("The AI detector is busy right now. Please try again in a moment.")
-        try:
-            # Sort by length so each batch pads to similar lengths, then restore order.
-            order = sorted(range(len(texts)), key=lambda i: len(texts[i]))
-            scored: dict[int, float] = {}
-            if progress:
-                progress(0, len(texts))
-            for start in range(0, len(order), BATCH_SIZE):
-                idx = order[start : start + BATCH_SIZE]
-                enc = self._tokenizer(
-                    [texts[i] for i in idx],
-                    padding=True,
-                    truncation=True,
-                    max_length=MODEL_MAX_TOKENS,
-                    return_tensors="pt",
-                )
+        # Sort by length so each batch pads to similar lengths, then restore order.
+        order = sorted(range(len(texts)), key=lambda i: len(texts[i]))
+        scored: dict[int, float] = {}
+        if progress:
+            progress(0, len(texts))
+        for start in range(0, len(order), BATCH_SIZE):
+            idx = order[start : start + BATCH_SIZE]
+            enc = self._tokenizer(
+                [texts[i] for i in idx],
+                padding=True,
+                truncation=True,
+                max_length=MODEL_MAX_TOKENS,
+                return_tensors="pt",
+            )
+            self._acquire(urgent=not background)
+            try:
                 with torch.inference_mode():
                     logits = self._model(enc["input_ids"], attention_mask=enc["attention_mask"])
-                probs = torch.sigmoid(logits).squeeze(-1).tolist()
-                for i, p in zip(idx, probs if isinstance(probs, list) else [probs]):
-                    scored[i] = float(p)
-                if progress:
-                    progress(len(scored), len(texts))
-            return [scored[i] for i in range(len(texts))]
-        finally:
-            self._infer_lock.release()
+            finally:
+                self._release()
+            probs = torch.sigmoid(logits).squeeze(-1).tolist()
+            for i, p in zip(idx, probs if isinstance(probs, list) else [probs]):
+                scored[i] = float(p)
+            if progress:
+                progress(len(scored), len(texts))
+        return [scored[i] for i in range(len(texts))]
 
 
 detector = AIDetector()

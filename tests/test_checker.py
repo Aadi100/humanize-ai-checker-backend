@@ -82,7 +82,7 @@ def test_check_endpoint_and_security_headers(fake_detector):
 
 
 def test_check_returns_503_while_model_unavailable(monkeypatch):
-    def unavailable(texts, progress=None):
+    def unavailable(texts, progress=None, background=False):
         raise DetectorUnavailable("The AI detector is still starting up. Please try again in a minute.")
 
     monkeypatch.setattr(detector, "probabilities", unavailable)
@@ -146,7 +146,7 @@ def test_detector_remembers_scores_and_only_scores_new_texts(monkeypatch):
     monkeypatch.setattr(d, "_ensure_ready", lambda: None)
     scored_batches: list[list[str]] = []
 
-    def fake_score(texts, progress):
+    def fake_score(texts, progress, background=False):
         scored_batches.append(list(texts))
         if progress:
             progress(len(texts), len(texts))
@@ -162,3 +162,71 @@ def test_detector_remembers_scores_and_only_scores_new_texts(monkeypatch):
     assert d.probabilities(["aaaa", "bb", "ccc"]) == [0.04, 0.02, 0.03]
     assert len(scored_batches) == 2  # nothing left for the model
     assert all(isinstance(k, bytes) and len(k) == 32 for k in d._score_cache)  # only hashes are kept
+
+
+def test_urgent_detector_work_goes_before_background_work():
+    import threading
+    import time
+
+    from app.services.detector import AIDetector
+
+    d = AIDetector()
+    d._acquire(urgent=False)  # a background job holds the model for its current batch
+    order: list[str] = []
+
+    def worker(name: str, urgent: bool):
+        d._acquire(urgent=urgent)
+        order.append(name)
+        d._release()
+
+    background = threading.Thread(target=worker, args=("background", False))
+    urgent = threading.Thread(target=worker, args=("urgent", True))
+    background.start()
+    time.sleep(0.1)  # the background job queued first...
+    urgent.start()
+    time.sleep(0.1)
+    d._release()
+    background.join(5)
+    urgent.join(5)
+    assert order == ["urgent", "background"]  # ...but the one somebody is waiting for goes first
+
+
+def test_busy_detector_gives_up_with_a_friendly_error(monkeypatch):
+    import pytest
+
+    from app.services import detector as detector_module
+
+    monkeypatch.setattr(detector_module, "BUSY_TIMEOUT_SECONDS", 0.05)
+    d = detector_module.AIDetector()
+    d._acquire(urgent=True)
+    with pytest.raises(DetectorUnavailable, match="busy"):
+        d._acquire(urgent=True)
+    d._release()
+    d._acquire(urgent=False)  # free again
+
+
+def test_scoring_runs_in_batches_reports_progress_and_restores_order():
+    import pytest
+
+    torch = pytest.importorskip("torch")
+    from app.services.detector import BATCH_SIZE, AIDetector
+
+    d = AIDetector()
+    acquired: list[bool] = []
+    real_acquire = d._acquire
+    d._acquire = lambda urgent: (acquired.append(urgent), real_acquire(urgent))[1]
+
+    def tokenizer(batch, **_):
+        # one number per text: its length, so the "model" can echo it back as a logit
+        return {"input_ids": torch.tensor([[float(len(t))] for t in batch]), "attention_mask": torch.ones(len(batch), 1)}
+
+    d._tokenizer = tokenizer
+    d._model = lambda ids, attention_mask=None: torch.logit(ids / 100.0)  # sigmoid(logit) == len/100
+    texts = ["x" * n for n in (50, 10, 40, 20, 30, 60)]  # 6 texts -> batches of 4 and 2
+    seen = []
+    assert BATCH_SIZE == 4
+    out = d._score_uncached(texts, lambda done, total: seen.append((done, total)), background=True)
+    assert [round(p, 2) for p in out] == [0.5, 0.1, 0.4, 0.2, 0.3, 0.6]  # original order restored
+    assert seen == [(0, 6), (4, 6), (6, 6)]
+    assert acquired == [False, False]  # background work asks for the model once per batch, not urgently
+    assert d._busy is False

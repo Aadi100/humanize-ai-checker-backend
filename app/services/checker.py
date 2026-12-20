@@ -122,19 +122,19 @@ def _prepare(text: str) -> _Prepared:
     return _Prepared(cleaned, sentences, words, sent_lengths, passages, passage_texts, _token_chunks(sentences))
 
 
-def overall_score(text: str, progress: Progress | None = None) -> float:
+def overall_score(text: str, progress: Progress | None = None, background: bool = False) -> float:
     """Just the headline AI percentage (0-100), the same number analyze_text reports as
     overall_score, without scoring the passages used for sentence highlighting. Because the
     detector caches what it scores, a later analyze_text of the same text only adds the passages."""
     prep = _prepare(text)
     if prep.single_pass:
-        return round(detector.probabilities([prep.cleaned], progress)[0] * 100.0, 1)
-    probs = detector.probabilities([c for c, _ in prep.chunks], progress)
+        return round(detector.probabilities([prep.cleaned], progress, background)[0] * 100.0, 1)
+    probs = detector.probabilities([c for c, _ in prep.chunks], progress, background)
     total_tokens = sum(n for _, n in prep.chunks) or 1
     return round(sum(p * n for p, (_, n) in zip(probs, prep.chunks)) / total_tokens * 100.0, 1)
 
 
-def analyze_text(text: str, progress: Progress | None = None) -> CheckResponse:
+def analyze_text(text: str, progress: Progress | None = None, background: bool = False) -> CheckResponse:
     prep = _prepare(text)
     cleaned, sentences, words = prep.cleaned, prep.sentences, prep.words
     sent_lengths, passages, passage_texts, chunks = prep.sent_lengths, prep.passages, prep.passage_texts, prep.chunks
@@ -143,10 +143,10 @@ def analyze_text(text: str, progress: Progress | None = None) -> CheckResponse:
     # One batched model call for both views. A text that fits in one chunk and one passage is
     # scored once.
     if prep.single_pass:
-        overall_prob = detector.probabilities([cleaned], progress)[0]
+        overall_prob = detector.probabilities([cleaned], progress, background)[0]
         passage_probs = [overall_prob]
     else:
-        probs = detector.probabilities([c for c, _ in chunks] + passage_texts, progress)
+        probs = detector.probabilities([c for c, _ in chunks] + passage_texts, progress, background)
         chunk_probs, passage_probs = probs[: len(chunks)], probs[len(chunks) :]
         total_tokens = sum(n for _, n in chunks) or 1
         overall_prob = sum(p * n for p, (_, n) in zip(chunk_probs, chunks)) / total_tokens

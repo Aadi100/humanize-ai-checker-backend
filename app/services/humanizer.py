@@ -250,15 +250,16 @@ async def humanize_until_clear(
     text: str,
     tone: Tone,
     strength: Strength,
-    analyze: Callable[[str], Awaitable[CheckResponse]],
-    quick_score: Callable[[str], Awaitable[float]],
+    analyze: Callable[..., Awaitable[CheckResponse]],
+    quick_score: Callable[..., Awaitable[float]],
     emit: Emit | None = None,
 ) -> tuple[str, list[str], CheckResponse, CheckResponse, TokenUsage]:
     """Write candidate rewrites in different voices, keep the one the detector rates lowest (after a
     readability penalty), then refine its flagged passages while the score stays high.
 
     `analyze` is the full check (headline score plus per-sentence view); `quick_score` is the
-    headline score alone, which is all that is needed to rank a candidate. Returns the text, notes,
+    headline score alone, which is all that is needed to rank a candidate. Both accept
+    `background=True` for work nobody is waiting on yet. Returns the text, notes,
     the check of the original, the check of the result, and the total DeepSeek token usage
     (calls cancelled before they finished are not counted)."""
     emit = emit or _no_emit
@@ -267,13 +268,16 @@ async def humanize_until_clear(
     usage = TokenUsage()
     total = len(_VOICES)
 
+    async def check_original() -> CheckResponse:
+        # Headline first, per-sentence view second, both as background work: the detector serves
+        # one batch at a time and a rewrite that has just arrived must not wait behind this.
+        emit("original_scored", score=await quick_score(text, background=True))
+        # The headline is already cached; this adds the passages. Nothing waits for it until the
+        # end, so it gives way to scoring the rewrites.
+        return await analyze(text, background=True)
+
     # The original is checked while DeepSeek is writing, so it costs no extra waiting.
-    before_task = asyncio.create_task(analyze(text))
-    before_task.add_done_callback(
-        lambda t: emit("original_scored", score=t.result().overall_score)
-        if not t.cancelled() and t.exception() is None
-        else None
-    )
+    before_task = asyncio.create_task(check_original())
     writers = {
         asyncio.create_task(humanize(text, tone, strength, voice, usage)): name for name, voice in _VOICES
     }
@@ -311,7 +315,8 @@ async def humanize_until_clear(
                     early = True
                     break
 
-        await _cancel_all(pending)  # only non-empty after an early accept
+        skipped = len(pending)  # versions still being written when one was clearly good enough
+        await _cancel_all(pending)
 
         # A truncated candidate is only used when every candidate was truncated.
         truncated_only = not complete and bool(truncated)
@@ -323,7 +328,7 @@ async def humanize_until_clear(
             raise errors[0]
 
         _, best_overall, best_name, best_text = min(complete, key=lambda c: c[0])
-        emit("picked", voice=best_name, score=best_overall, tried=len(complete), total=total, early=early)
+        emit("picked", voice=best_name, score=best_overall, tried=len(complete), total=total, skipped=skipped)
 
         emit("analyzing_winner")
         best_check = await analyze(best_text)  # reuses the cached headline score; adds the passages

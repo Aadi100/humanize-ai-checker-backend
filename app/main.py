@@ -176,8 +176,8 @@ async def _run_humanize(
         payload.text,
         tone=payload.tone,
         strength=payload.strength,
-        analyze=lambda candidate: run_in_threadpool(analyze_text, candidate),
-        quick_score=lambda candidate: run_in_threadpool(overall_score, candidate),
+        analyze=lambda candidate, background=False: run_in_threadpool(analyze_text, candidate, None, background),
+        quick_score=lambda candidate, background=False: run_in_threadpool(overall_score, candidate, None, background),
         emit=emit,
     )
     background.add_task(

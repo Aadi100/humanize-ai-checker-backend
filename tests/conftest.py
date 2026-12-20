@@ -36,7 +36,7 @@ class FakeDetector:
     def count_tokens(self, text: str) -> int:
         return len(text.split())
 
-    def probabilities(self, texts: list[str], progress=None) -> list[float]:
+    def probabilities(self, texts: list[str], progress=None, background=False) -> list[float]:
         self.calls.append(list(texts))
         out = []
         for i, t in enumerate(texts, start=1):

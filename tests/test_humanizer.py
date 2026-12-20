@@ -232,6 +232,24 @@ def test_clearly_good_candidate_is_accepted_without_waiting_for_the_others(serve
     assert any("1 version tried" in n for n in data["notes"])
 
 
+def test_picked_event_says_how_many_versions_were_skipped(server_key, fake_detector):
+    import asyncio
+    import json
+
+    fake_detector.by_marker = {"fast-paced": 0.9, "Quick": 0.1}
+
+    async def fake_post(self, url, json, headers):
+        if "tell it the way" in json["messages"][0]["content"]:
+            return _deepseek_response(content="Quick answer.")
+        await asyncio.sleep(30)
+        return _deepseek_response(content="Slow answer.")
+
+    with patch("httpx.AsyncClient.post", new=fake_post):
+        events = [json.loads(l) for l in client.post("/api/humanize/stream", json={"text": SAMPLE_TEXT}).text.splitlines()]
+    picked = next(e for e in events if e.get("stage") == "picked")
+    assert (picked["tried"], picked["skipped"]) == (1, 2)
+
+
 def test_original_is_checked_while_the_rewrites_are_still_being_written(fake_detector):
     import asyncio
 
@@ -242,11 +260,11 @@ def test_original_is_checked_while_the_rewrites_are_still_being_written(fake_det
     fake_detector.by_marker = {"orig": 0.9, "good": 0.1}
     order: list[str] = []
 
-    async def analyze(text):
+    async def analyze(text, background=False):
         order.append(f"analyze:{text[:4]}")
         return analyze_text(text)
 
-    async def quick_score(text):
+    async def quick_score(text, background=False):
         order.append(f"quick:{text[:4]}")
         return overall_score(text)
 
@@ -289,7 +307,7 @@ def test_humanize_stream_reports_each_stage_then_the_result(server_key, fake_det
     assert stages.index("writing") < stages.index("picked") < stages.index("refining")
     assert "original_scored" in stages
     picked = next(e for e in events if e.get("stage") == "picked")
-    assert picked["total"] == 3 and picked["early"] is False
+    assert picked["total"] == 3 and picked["skipped"] == 0
     scored = [e for e in events if e.get("stage") == "candidate_scored"]
     assert [e["done"] for e in scored] == [1, 2, 3]
     refined = next(e for e in events if e.get("stage") == "refined")
