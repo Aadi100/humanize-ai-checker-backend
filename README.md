@@ -78,3 +78,22 @@ This app writes `event_type` values `visit`, `check`, `humanize` and `plagiarism
 
 * Set `TRUSTED_PROXY_COUNT` to the number of proxies in front of the API: 1 for nginx alone, 2 for Cloudflare plus nginx. Rate limits and visitor counts then use the real client IP from `X-Forwarded-For`. Leave it at `0` when the API is reached directly, so clients can't spoof their IP.
 * Set `CORS_ORIGINS` to your public origin.
+
+## Regression benchmark
+
+`benchmarks/run.py` scores a fixed set of texts so you can tell whether a change to the prompts, the detector or the ranking made things better or worse. Run it from `backend/` with the virtual environment active.
+
+```bash
+python -m benchmarks.run --detector-only --save   # no API key needed: does the detector still separate AI from human text?
+python -m benchmarks.run --save                   # also humanizes every AI text (spends rewriting-API tokens)
+python -m benchmarks.run --combos natural:medium,academic:strong --limit 10
+python -m benchmarks.run --baseline benchmarks/results/baseline.json   # exit code 1 on a regression
+```
+
+- Texts: the labelled samples in `tests/data/detector_samples.py` plus any `*.txt` in `benchmarks/private/` (git-ignored). Name your own files `ai_*.txt` or `human_*.txt`; 20-30 of your own essays, emails, stories and technical pieces make the best test set.
+- Results go to `benchmarks/results/` (git-ignored). Copy a good run to `baseline.json` to compare against.
+- A run fails the comparison when the median humanized score rises by more than 5 points, the share of texts under 30% falls by more than 10 points, or the detector's AI-flagged / human-passed rate falls by more than 5 points.
+
+Current detector baseline (bundled samples): flags 14/14 AI texts and passes 15/18 human texts; the three it flags are Dickens, a news article and Lincoln's Gettysburg Address (formal, widely published writing is its known weak spot).
+
+A second detector (`Hello-SimpleAI/chatgpt-detector-roberta`) was tested on the same samples and not adopted: alone it flagged only 9/14 AI texts, and averaged with the main model it fixed one human text out of 18, which is within noise, for about 0.5 GB more RAM.

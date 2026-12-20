@@ -13,3 +13,7 @@ __pycache__/
 # Local Hugging Face / model caches
 .cache/
 models/
+
+# Private benchmark texts and run results (scores only, but keep them off GitHub)
+benchmarks/private/
+benchmarks/results/
