@@ -81,7 +81,8 @@ def test_humanize_uses_server_key_only_and_rechecks_both_texts(server_key, fake_
     assert data["humanized_text"] == REWRITE
     assert data["before_check"]["overall_score"] == 90.0
     assert data["after_check"]["overall_score"] == 25.0
-    assert any("DeepSeek" in n for n in data["notes"])
+    assert any("casual tone at strong strength" in n for n in data["notes"])
+    assert not any("deepseek" in n.lower() for n in data["notes"])
 
 
 def test_truncated_rewrite_adds_note(server_key):

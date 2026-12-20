@@ -263,7 +263,6 @@ async def humanize_until_clear(
     the check of the original, the check of the result, and the total DeepSeek token usage
     (calls cancelled before they finished are not counted)."""
     emit = emit or _no_emit
-    settings = get_settings()
     started = time.monotonic()
     usage = TokenUsage()
     total = len(_VOICES)
@@ -365,7 +364,7 @@ async def humanize_until_clear(
         raise
 
     notes = [
-        f"Rewritten by DeepSeek ({settings.deepseek_model}) in a {tone} tone at {strength} strength: "
+        f"Rewritten in a {tone} tone at {strength} strength: "
         f"{len(complete)} version{'s' if len(complete) > 1 else ''} tried, '{best_name}' voice kept."
     ]
     if refinements:
