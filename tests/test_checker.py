@@ -82,7 +82,7 @@ def test_check_endpoint_and_security_headers(fake_detector):
 
 
 def test_check_returns_503_while_model_unavailable(monkeypatch):
-    def unavailable(texts):
+    def unavailable(texts, progress=None):
         raise DetectorUnavailable("The AI detector is still starting up. Please try again in a minute.")
 
     monkeypatch.setattr(detector, "probabilities", unavailable)
@@ -101,3 +101,64 @@ def test_control_characters_sanitized():
     response = client.post("/api/check", json={"text": "Hello\x00 world\x07!"})
     assert response.status_code == 200
     assert response.json()["sentences"][0]["text"] == "Hello world!"
+
+
+def test_check_stream_reports_progress_then_the_same_result_as_the_plain_endpoint():
+    import json
+
+    plain = client.post("/api/check", json={"text": SAMPLE}).json()
+    response = client.post("/api/check/stream", json={"text": SAMPLE})
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("application/x-ndjson")
+    events = [json.loads(line) for line in response.text.splitlines() if line.strip()]
+    assert events[0] == {"type": "progress", "stage": "analyzing"}
+    scoring = [e for e in events if e.get("stage") == "scoring"]
+    assert scoring and scoring[-1]["done"] == scoring[-1]["total"]
+    assert events[-1]["type"] == "result"
+    assert events[-1]["data"] == plain
+
+
+def test_check_stream_refuses_up_front_while_the_model_is_loading(monkeypatch):
+    from app.services.detector import AIDetector
+
+    monkeypatch.setattr(AIDetector, "state", property(lambda self: "loading"))
+    response = client.post("/api/check/stream", json={"text": SAMPLE})
+    assert response.status_code == 503
+    assert response.headers["retry-after"] == "30"
+    assert "starting up" in response.json()["detail"]
+
+
+def test_overall_score_matches_the_full_analysis(fake_detector):
+    from app.services.checker import overall_score
+
+    fake_detector.by_marker = {"Alpha": 0.9, "Omega": 0.2}
+    short = "Alpha " * 60
+    long_text = " ".join(["Alpha " + "word " * 25 + "end." for _ in range(40)] + ["Omega " + "word " * 25 + "end." for _ in range(30)])
+    for text in (short, long_text):
+        assert overall_score(text) == analyze_text(text).overall_score
+    assert len(analyze_text(long_text).sentences) > 50  # really exercised the multi-chunk path
+
+
+def test_detector_remembers_scores_and_only_scores_new_texts(monkeypatch):
+    from app.services.detector import AIDetector
+
+    d = AIDetector()
+    monkeypatch.setattr(d, "_ensure_ready", lambda: None)
+    scored_batches: list[list[str]] = []
+
+    def fake_score(texts, progress):
+        scored_batches.append(list(texts))
+        if progress:
+            progress(len(texts), len(texts))
+        return [len(t) / 100 for t in texts]
+
+    monkeypatch.setattr(d, "_score_uncached", fake_score)
+    seen = []
+    assert d.probabilities(["aaaa", "bb", "aaaa"], lambda done, total: seen.append((done, total))) == [0.04, 0.02, 0.04]
+    assert scored_batches == [["aaaa", "bb"]]  # the duplicate is scored once
+    assert seen == [(2, 2)]
+    assert d.probabilities(["bb", "ccc"]) == [0.02, 0.03]
+    assert scored_batches[1] == ["ccc"]  # "bb" came from the cache
+    assert d.probabilities(["aaaa", "bb", "ccc"]) == [0.04, 0.02, 0.03]
+    assert len(scored_batches) == 2  # nothing left for the model
+    assert all(isinstance(k, bytes) and len(k) == 32 for k in d._score_cache)  # only hashes are kept

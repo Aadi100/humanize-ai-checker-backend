@@ -10,6 +10,8 @@ they don't affect the score.
 
 import math
 import re
+from collections.abc import Callable
+from dataclasses import dataclass
 from statistics import pstdev
 
 from app.schemas import CheckResponse, MetricsBreakdown, SentenceAnalysis
@@ -89,27 +91,62 @@ def _token_chunks(sentences: list[str]) -> list[tuple[str, int]]:
     return chunks
 
 
-def analyze_text(text: str) -> CheckResponse:
+Progress = Callable[[int, int], None]  # (texts scored so far, texts the model has to score)
+
+
+@dataclass
+class _Prepared:
+    cleaned: str
+    sentences: list[str]
+    words: list[str]
+    sent_lengths: list[int]
+    passages: list[list[int]]
+    passage_texts: list[str]
+    chunks: list[tuple[str, int]]
+
+    @property
+    def single_pass(self) -> bool:
+        """A text that fits in one chunk and one passage is scored once, as written."""
+        return len(self.chunks) == 1 and len(self.passages) == 1
+
+
+def _prepare(text: str) -> _Prepared:
     cleaned = text.strip()
     if not cleaned:
         raise ValueError("Input text cannot be empty.")
-
     sentences = split_sentences(cleaned) or [cleaned]
     words = _extract_words(cleaned)
-    word_count = len(words)
     sent_lengths = [max(1, len(_extract_words(s))) for s in sentences]
-
-    passages = _group_passages(sentences, sent_lengths, word_count)
+    passages = _group_passages(sentences, sent_lengths, len(words))
     passage_texts = [" ".join(sentences[i] for i in group) for group in passages]
-    chunks = _token_chunks(sentences)
+    return _Prepared(cleaned, sentences, words, sent_lengths, passages, passage_texts, _token_chunks(sentences))
+
+
+def overall_score(text: str, progress: Progress | None = None) -> float:
+    """Just the headline AI percentage (0-100), the same number analyze_text reports as
+    overall_score, without scoring the passages used for sentence highlighting. Because the
+    detector caches what it scores, a later analyze_text of the same text only adds the passages."""
+    prep = _prepare(text)
+    if prep.single_pass:
+        return round(detector.probabilities([prep.cleaned], progress)[0] * 100.0, 1)
+    probs = detector.probabilities([c for c, _ in prep.chunks], progress)
+    total_tokens = sum(n for _, n in prep.chunks) or 1
+    return round(sum(p * n for p, (_, n) in zip(probs, prep.chunks)) / total_tokens * 100.0, 1)
+
+
+def analyze_text(text: str, progress: Progress | None = None) -> CheckResponse:
+    prep = _prepare(text)
+    cleaned, sentences, words = prep.cleaned, prep.sentences, prep.words
+    sent_lengths, passages, passage_texts, chunks = prep.sent_lengths, prep.passages, prep.passage_texts, prep.chunks
+    word_count = len(words)
 
     # One batched model call for both views. A text that fits in one chunk and one passage is
     # scored once.
-    if len(chunks) == 1 and len(passages) == 1:
-        overall_prob = detector.probabilities([cleaned])[0]
+    if prep.single_pass:
+        overall_prob = detector.probabilities([cleaned], progress)[0]
         passage_probs = [overall_prob]
     else:
-        probs = detector.probabilities([c for c, _ in chunks] + passage_texts)
+        probs = detector.probabilities([c for c, _ in chunks] + passage_texts, progress)
         chunk_probs, passage_probs = probs[: len(chunks)], probs[len(chunks) :]
         total_tokens = sum(n for _, n in chunks) or 1
         overall_prob = sum(p * n for p, (_, n) in zip(chunk_probs, chunks)) / total_tokens

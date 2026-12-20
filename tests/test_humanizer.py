@@ -59,7 +59,7 @@ def test_humanize_without_server_key_returns_503(monkeypatch):
 
 
 def test_humanize_uses_server_key_only_and_rechecks_both_texts(server_key, fake_detector):
-    fake_detector.by_marker = {"fast-paced": 0.9, "Teams use": 0.2}
+    fake_detector.by_marker = {"fast-paced": 0.9, "Teams use": 0.25}
     with patch("httpx.AsyncClient.post", new=AsyncMock(return_value=_deepseek_response())) as mock_post:
         response = client.post(
             "/api/humanize",
@@ -80,7 +80,7 @@ def test_humanize_uses_server_key_only_and_rechecks_both_texts(server_key, fake_
     data = response.json()
     assert data["humanized_text"] == REWRITE
     assert data["before_check"]["overall_score"] == 90.0
-    assert data["after_check"]["overall_score"] == 20.0
+    assert data["after_check"]["overall_score"] == 25.0
     assert any("DeepSeek" in n for n in data["notes"])
 
 
@@ -112,13 +112,13 @@ def _sequenced(*responses):
 
 
 def test_lowest_scoring_candidate_wins(server_key, fake_detector):
-    fake_detector.by_marker = {"fast-paced": 0.9, "Spoken": 0.6, "Plain": 0.2, "Reflective": 0.5}
+    fake_detector.by_marker = {"fast-paced": 0.9, "Spoken": 0.6, "Plain": 0.25, "Reflective": 0.5}
     mock = _sequenced("Spoken version here.", "Plain version here.", "Reflective version here.")
     with patch("httpx.AsyncClient.post", new=mock):
         data = client.post("/api/humanize", json={"text": SAMPLE_TEXT}).json()
     assert mock.await_count == 3
     assert data["humanized_text"] == "Plain version here."
-    assert data["after_check"]["overall_score"] == 20.0
+    assert data["after_check"]["overall_score"] == 25.0
     assert any("'plain' voice kept" in n for n in data["notes"])
 
 
@@ -201,3 +201,124 @@ def test_token_usage_is_summed_over_every_call_and_recorded(server_key, fake_det
     assert kwargs["tokens_in"] == 400   # 4 calls x 100 prompt tokens
     assert kwargs["tokens_out"] == 160  # 4 calls x 40 completion tokens
     assert kwargs["api_calls"] == 4
+
+
+# --- speed: early accept, overlap -------------------------------------------------------------
+
+
+def test_clearly_good_candidate_is_accepted_without_waiting_for_the_others(server_key, fake_detector):
+    """The first voice finishes quickly and scores well under 20%; the slow ones are cancelled."""
+    import asyncio
+    import time
+
+    fake_detector.by_marker = {"fast-paced": 0.9, "Quick": 0.1, "Slow": 0.1}
+    started_calls = []
+
+    async def fake_post(self, url, json, headers):
+        voice_prompt = json["messages"][0]["content"]
+        started_calls.append(1)
+        if "tell it the way" in voice_prompt:  # the "spoken" voice answers at once
+            return _deepseek_response(content="Quick answer.", tokens=(100, 40))
+        await asyncio.sleep(30)  # would time the test out if it were awaited
+        return _deepseek_response(content="Slow answer.")
+
+    t0 = time.monotonic()
+    with patch("httpx.AsyncClient.post", new=fake_post):
+        data = client.post("/api/humanize", json={"text": SAMPLE_TEXT}).json()
+    assert time.monotonic() - t0 < 10
+    assert len(started_calls) == 3  # all three were started in parallel...
+    assert data["humanized_text"] == "Quick answer."  # ...but only the first was needed
+    assert data["after_check"]["overall_score"] == 10.0
+    assert any("1 version tried" in n for n in data["notes"])
+
+
+def test_original_is_checked_while_the_rewrites_are_still_being_written(fake_detector):
+    import asyncio
+
+    from app.services.checker import analyze_text, overall_score
+    from app.services.humanizer import humanize_until_clear
+    import app.services.humanizer as hz
+
+    fake_detector.by_marker = {"orig": 0.9, "good": 0.1}
+    order: list[str] = []
+
+    async def analyze(text):
+        order.append(f"analyze:{text[:4]}")
+        return analyze_text(text)
+
+    async def quick_score(text):
+        order.append(f"quick:{text[:4]}")
+        return overall_score(text)
+
+    async def fake_chat(messages, temperature, usage):
+        order.append("chat")
+        await asyncio.sleep(0.05)
+        return "good rewrite text here.", "stop"
+
+    original_chat = hz._chat
+    hz._chat = fake_chat
+    try:
+        asyncio.run(humanize_until_clear("orig text goes here.", "natural", "medium", analyze, quick_score))
+    finally:
+        hz._chat = original_chat
+    # The original's check is already running while the rewrites are still being written.
+    assert order.index("analyze:orig") < order.index("quick:good")
+    assert order.index("chat") < order.index("quick:good")
+
+
+# --- progress streams -------------------------------------------------------------------------
+
+
+def _events(response):
+    import json
+
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("application/x-ndjson")
+    assert response.headers["x-accel-buffering"] == "no"
+    return [json.loads(line) for line in response.text.splitlines() if line.strip()]
+
+
+def test_humanize_stream_reports_each_stage_then_the_result(server_key, fake_detector):
+    fake_detector.by_marker = {"fast-paced": 0.9, "Candidate": 0.8, "Refined": 0.25}
+    mock = _sequenced("Candidate A.", "Candidate B.", "Candidate C.", "Refined text.")
+    with patch("httpx.AsyncClient.post", new=mock):
+        events = _events(client.post("/api/humanize/stream", json={"text": SAMPLE_TEXT}))
+    stages = [e["stage"] for e in events if e["type"] == "progress"]
+    for expected in ("writing", "candidate_written", "candidate_scored", "picked", "analyzing_winner", "refining", "refined"):
+        assert expected in stages, expected
+    assert stages.index("writing") < stages.index("picked") < stages.index("refining")
+    assert "original_scored" in stages
+    picked = next(e for e in events if e.get("stage") == "picked")
+    assert picked["total"] == 3 and picked["early"] is False
+    scored = [e for e in events if e.get("stage") == "candidate_scored"]
+    assert [e["done"] for e in scored] == [1, 2, 3]
+    refined = next(e for e in events if e.get("stage") == "refined")
+    assert refined["kept"] is True and refined["score"] == 25.0
+    result = events[-1]
+    assert result["type"] == "result"
+    assert result["data"]["humanized_text"] == "Refined text."
+    assert result["data"]["after_check"]["overall_score"] == 25.0
+
+
+def test_humanize_stream_reports_a_service_error_as_an_error_event(server_key):
+    with patch("httpx.AsyncClient.post", new=AsyncMock(return_value=_deepseek_response(status=402))):
+        events = _events(client.post("/api/humanize/stream", json={"text": SAMPLE_TEXT}))
+    assert events[-1] == {"type": "error", "status": 503, "detail": "The rewriting service is out of credit. Please try again later."}
+    assert "sk-server" not in str(events)
+
+
+def test_humanize_stream_refuses_up_front_when_the_server_cannot_rewrite(monkeypatch):
+    monkeypatch.setattr("app.services.humanizer.get_settings", lambda: _settings(""))
+    response = client.post("/api/humanize/stream", json={"text": SAMPLE_TEXT})
+    assert response.status_code == 503  # a normal HTTP error, not a stream
+
+
+def test_humanize_stream_refuses_up_front_while_the_detector_is_loading(server_key, monkeypatch):
+    from app.services.detector import AIDetector
+
+    monkeypatch.setattr(AIDetector, "state", property(lambda self: "loading"))
+    with patch("httpx.AsyncClient.post", new=AsyncMock(return_value=_deepseek_response())) as mock_post:
+        response = client.post("/api/humanize/stream", json={"text": SAMPLE_TEXT})
+    assert response.status_code == 503
+    assert response.headers["retry-after"] == "30"
+    assert mock_post.await_count == 0  # no rewrite credit spent when the result couldn't be checked

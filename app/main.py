@@ -4,7 +4,7 @@ import logging
 from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from app.config import get_settings
 from app.schemas import (
     CapabilitiesResponse,
@@ -29,10 +29,11 @@ from app.security import (
     visit_rate_limiter,
 )
 from app.services.analytics import analytics_service
-from app.services.checker import analyze_text
+from app.services.checker import analyze_text, overall_score
 from app.services.detector import DetectorUnavailable, detector
 from app.services.humanizer import humanize_until_clear, is_humanizer_enabled
 from app.services.plagiarism import check_plagiarism, is_web_search_enabled
+from app.streaming import STREAM_HEADERS, ndjson_events
 
 settings = get_settings()
 
@@ -126,9 +127,7 @@ async def record_visit(request: Request) -> VisitResponse:
     return VisitResponse(recorded=recorded)
 
 
-@app.post("/api/check", response_model=CheckResponse, dependencies=[Depends(check_rate_limiter.check)])
-async def check_text(request: Request, payload: CheckRequest, background: BackgroundTasks) -> CheckResponse:
-    result = await run_in_threadpool(analyze_text, payload.text)
+def _record_check(background: BackgroundTasks, request: Request, result: CheckResponse) -> None:
     # Analytics runs after the response is sent so a slow/unavailable DB never delays users.
     background.add_task(
         analytics_service.record_event,
@@ -137,19 +136,49 @@ async def check_text(request: Request, payload: CheckRequest, background: Backgr
         word_count=result.metrics.word_count,
         before_score=result.overall_score,
     )
+
+
+@app.post("/api/check", response_model=CheckResponse, dependencies=[Depends(check_rate_limiter.check)])
+async def check_text(request: Request, payload: CheckRequest, background: BackgroundTasks) -> CheckResponse:
+    result = await run_in_threadpool(analyze_text, payload.text)
+    _record_check(background, request, result)
     return result
 
 
-@app.post("/api/humanize", response_model=HumanizeResponse, dependencies=[Depends(humanize_rate_limiter.check)])
-async def humanize_text(request: Request, payload: HumanizeRequest, background: BackgroundTasks) -> HumanizeResponse:
+@app.post("/api/check/stream", dependencies=[Depends(check_rate_limiter.check)])
+async def check_text_stream(request: Request, payload: CheckRequest, background: BackgroundTasks) -> StreamingResponse:
+    """Same check as /api/check, streamed as progress events followed by the result (see app/streaming.py)."""
+    detector.assert_ready()  # refuse with a normal HTTP error before the stream starts
+
+    async def job(emit):
+        emit("analyzing")
+        result = await run_in_threadpool(
+            analyze_text, payload.text, lambda done, total: emit("scoring", done=done, total=total)
+        )
+        _record_check(background, request, result)
+        return result.model_dump(mode="json")
+
+    return StreamingResponse(
+        ndjson_events(job), media_type="application/x-ndjson", headers=STREAM_HEADERS, background=background
+    )
+
+
+def _require_humanizer() -> None:
     if not is_humanizer_enabled():
         raise HTTPException(status_code=503, detail="The humanizer isn't enabled on this server yet.")
-    before_check = await run_in_threadpool(analyze_text, payload.text)
-    rewritten, notes, after_check, usage = await humanize_until_clear(
+    detector.assert_ready()  # don't spend rewrite credit when the result couldn't be checked
+
+
+async def _run_humanize(
+    request: Request, payload: HumanizeRequest, background: BackgroundTasks, emit=None
+) -> HumanizeResponse:
+    rewritten, notes, before_check, after_check, usage = await humanize_until_clear(
         payload.text,
         tone=payload.tone,
         strength=payload.strength,
         analyze=lambda candidate: run_in_threadpool(analyze_text, candidate),
+        quick_score=lambda candidate: run_in_threadpool(overall_score, candidate),
+        emit=emit,
     )
     background.add_task(
         analytics_service.record_event,
@@ -170,6 +199,28 @@ async def humanize_text(request: Request, payload: HumanizeRequest, background: 
         before_check=before_check,
         after_check=after_check,
         notes=notes,
+    )
+
+
+@app.post("/api/humanize", response_model=HumanizeResponse, dependencies=[Depends(humanize_rate_limiter.check)])
+async def humanize_text(request: Request, payload: HumanizeRequest, background: BackgroundTasks) -> HumanizeResponse:
+    _require_humanizer()
+    return await _run_humanize(request, payload, background)
+
+
+@app.post("/api/humanize/stream", dependencies=[Depends(humanize_rate_limiter.check)])
+async def humanize_text_stream(
+    request: Request, payload: HumanizeRequest, background: BackgroundTasks
+) -> StreamingResponse:
+    """Same rewrite as /api/humanize, streamed as progress events followed by the result."""
+    _require_humanizer()
+
+    async def job(emit):
+        result = await _run_humanize(request, payload, background, emit)
+        return result.model_dump(mode="json")
+
+    return StreamingResponse(
+        ndjson_events(job), media_type="application/x-ndjson", headers=STREAM_HEADERS, background=background
     )
 
 

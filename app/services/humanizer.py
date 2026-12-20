@@ -2,10 +2,16 @@
 
 How a rewrite is produced:
 1. Several candidate rewrites are generated in parallel, each in a different writing voice.
-2. Every candidate is scored by the AI detector. The winner is the lowest score after a small
-   penalty for choppy writing (too many fragments), so the result stays readable.
+   The original text is checked at the same time, while the model is writing.
+2. Each candidate is scored by the AI detector the moment it arrives (headline score only; the
+   per-sentence view is built for the winner alone). The winner is the lowest score after a small
+   penalty for choppy writing (too many fragments), so the result stays readable. As soon as a
+   candidate is clearly good (EARLY_ACCEPT_SCORE) the remaining ones are cancelled.
 3. If the winner still reads as AI, only its flagged passages are rewritten again (up to
    MAX_REFINEMENTS times) while the passages that already pass are kept word for word.
+
+`emit(stage, **info)` reports progress (stage names are listed where they are emitted) so the
+page can show exactly what is happening.
 """
 
 import asyncio
@@ -30,6 +36,7 @@ REQUEST_TIMEOUT_SECONDS = 120.0
 MAX_OUTPUT_TOKENS = 8000  # DeepSeek chat output limit; 15k characters of input is ~4k tokens
 MAX_REFINEMENTS = 3          # targeted passes while the best candidate scores above TARGET_SCORE
 TARGET_SCORE = 30.0          # keep refining until the detector score falls below this (or passes run out)
+EARLY_ACCEPT_SCORE = 20.0    # a candidate ranked at or below this is accepted without waiting for the rest
 TIME_BUDGET_SECONDS = 110.0  # stop refining before the reverse proxy's 180 s limit
 FRAGMENT_WORDS = 5           # sentences this short count as fragments for the readability penalty
 FRAGMENT_ALLOWANCE = 0.25    # share of fragments tolerated before the penalty starts
@@ -223,74 +230,144 @@ async def humanize(
     )
 
 
+Emit = Callable[..., None]
+
+
+def _no_emit(_stage: str, **_info) -> None:
+    return None
+
+
+async def _cancel_all(tasks) -> None:
+    """Cancel tasks and wait until they have really stopped (their HTTP requests are closed)."""
+    tasks = [t for t in tasks if not t.done()]
+    for task in tasks:
+        task.cancel()
+    if tasks:
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
 async def humanize_until_clear(
     text: str,
     tone: Tone,
     strength: Strength,
     analyze: Callable[[str], Awaitable[CheckResponse]],
-) -> tuple[str, list[str], CheckResponse, TokenUsage]:
-    """Generate candidate rewrites in different voices, keep the one the detector rates lowest (after
-    a readability penalty), then refine its flagged passages while the score stays high.
-    Returns the text, notes, its detector check and the total DeepSeek token usage."""
+    quick_score: Callable[[str], Awaitable[float]],
+    emit: Emit | None = None,
+) -> tuple[str, list[str], CheckResponse, CheckResponse, TokenUsage]:
+    """Write candidate rewrites in different voices, keep the one the detector rates lowest (after a
+    readability penalty), then refine its flagged passages while the score stays high.
+
+    `analyze` is the full check (headline score plus per-sentence view); `quick_score` is the
+    headline score alone, which is all that is needed to rank a candidate. Returns the text, notes,
+    the check of the original, the check of the result, and the total DeepSeek token usage
+    (calls cancelled before they finished are not counted)."""
+    emit = emit or _no_emit
     settings = get_settings()
     started = time.monotonic()
     usage = TokenUsage()
+    total = len(_VOICES)
 
-    results = await asyncio.gather(
-        *(humanize(text, tone, strength, voice, usage) for _, voice in _VOICES), return_exceptions=True
+    # The original is checked while DeepSeek is writing, so it costs no extra waiting.
+    before_task = asyncio.create_task(analyze(text))
+    before_task.add_done_callback(
+        lambda t: emit("original_scored", score=t.result().overall_score)
+        if not t.cancelled() and t.exception() is None
+        else None
     )
-    candidates: list[tuple[str, str, str | None]] = [
-        (name, r[0], r[1]) for (name, _), r in zip(_VOICES, results) if not isinstance(r, BaseException)
-    ]
-    if not candidates:
-        first_error = next(r for r in results if isinstance(r, BaseException))
-        raise first_error
+    writers = {
+        asyncio.create_task(humanize(text, tone, strength, voice, usage)): name for name, voice in _VOICES
+    }
+    order = list(writers)  # voice order, so candidates that finish together are handled the same way every time
+    pending = set(writers)
 
-    # A truncated candidate is only used when every candidate was truncated.
-    complete = [c for c in candidates if c[2] != "length"]
-    pool = complete or candidates
-    truncated = not complete
+    try:
+        emit("writing", total=total)
+        complete: list[tuple[float, float, str, str]] = []  # (rank, headline score, voice, text)
+        truncated: list[tuple[str, str]] = []  # candidates cut off by the length limit
+        errors: list[Exception] = []
+        written = 0
+        early = False
 
-    best_name, best_text, best_check, best_rank = "", "", None, float("inf")
-    for name, candidate, _ in pool:
-        check = await analyze(candidate)
-        rank = _ranking_score(check, candidate)
-        if rank < best_rank:
-            best_name, best_text, best_check, best_rank = name, candidate, check, rank
-    assert best_check is not None
-    first_score = best_check.overall_score
+        while pending and not early:
+            done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+            for task in sorted(done, key=order.index):
+                name = writers[task]
+                try:
+                    content, finish = task.result()
+                except Exception as exc:  # one failed voice never fails the request
+                    errors.append(exc)
+                    emit("candidate_failed", voice=name)
+                    continue
+                written += 1
+                emit("candidate_written", done=written, total=total)
+                if finish == "length":
+                    truncated.append((name, content))
+                    continue
+                overall = await quick_score(content)
+                rank = overall + choppiness_penalty(content)
+                complete.append((rank, overall, name, content))
+                emit("candidate_scored", done=len(complete), total=total, score=overall)
+                if rank <= EARLY_ACCEPT_SCORE:
+                    early = True
+                    break
 
-    refinements = 0
-    while best_check.overall_score >= TARGET_SCORE and refinements < MAX_REFINEMENTS:
-        if time.monotonic() - started > TIME_BUDGET_SECONDS:
-            break
-        try:
-            refined, finish = await _chat(
-                [
-                    {"role": "system", "content": _system_prompt(tone, "strong")},
-                    {"role": "user", "content": _refinement_message(best_text, best_check)},
-                ],
-                _TEMPERATURE["strong"],
-                usage,
-            )
-        except HTTPException:
-            break  # keep the best version so far
-        refinements += 1
-        if finish == "length":
-            continue  # never prefer an incomplete rewrite
-        refined_check = await analyze(refined)
-        if _ranking_score(refined_check, refined) < _ranking_score(best_check, best_text):
-            best_text, best_check = refined, refined_check
+        await _cancel_all(pending)  # only non-empty after an early accept
+
+        # A truncated candidate is only used when every candidate was truncated.
+        truncated_only = not complete and bool(truncated)
+        if truncated_only:
+            for name, content in truncated:
+                overall = await quick_score(content)
+                complete.append((overall + choppiness_penalty(content), overall, name, content))
+        if not complete:
+            raise errors[0]
+
+        _, best_overall, best_name, best_text = min(complete, key=lambda c: c[0])
+        emit("picked", voice=best_name, score=best_overall, tried=len(complete), total=total, early=early)
+
+        emit("analyzing_winner")
+        best_check = await analyze(best_text)  # reuses the cached headline score; adds the passages
+        before_check = await before_task
+
+        first_score = best_check.overall_score
+        refinements = 0
+        while best_check.overall_score >= TARGET_SCORE and refinements < MAX_REFINEMENTS:
+            if time.monotonic() - started > TIME_BUDGET_SECONDS:
+                break
+            emit("refining", round=refinements + 1, of=MAX_REFINEMENTS, score=best_check.overall_score)
+            try:
+                refined, finish = await _chat(
+                    [
+                        {"role": "system", "content": _system_prompt(tone, "strong")},
+                        {"role": "user", "content": _refinement_message(best_text, best_check)},
+                    ],
+                    _TEMPERATURE["strong"],
+                    usage,
+                )
+            except HTTPException:
+                break  # keep the best version so far
+            refinements += 1
+            if finish == "length":
+                emit("refined", round=refinements, score=best_check.overall_score, kept=False)
+                continue  # never prefer an incomplete rewrite
+            refined_overall = await quick_score(refined)
+            kept = refined_overall + choppiness_penalty(refined) < _ranking_score(best_check, best_text)
+            if kept:
+                best_text, best_check = refined, await analyze(refined)
+            emit("refined", round=refinements, score=refined_overall, kept=kept)
+    except BaseException:
+        await _cancel_all([*pending, before_task])
+        raise
 
     notes = [
         f"Rewritten by DeepSeek ({settings.deepseek_model}) in a {tone} tone at {strength} strength: "
-        f"{len(pool)} version{'s' if len(pool) > 1 else ''} tried, '{best_name}' voice kept."
+        f"{len(complete)} version{'s' if len(complete) > 1 else ''} tried, '{best_name}' voice kept."
     ]
     if refinements:
         notes.append(
             f"Flagged passages rewritten {refinements} more time{'s' if refinements > 1 else ''}: "
             f"{first_score:.0f}% → {best_check.overall_score:.0f}% AI."
         )
-    if truncated:
+    if truncated_only:
         notes.append("The text was too long to rewrite completely; the end may be missing.")
-    return best_text, notes, best_check, usage
+    return best_text, notes, before_check, best_check, usage
