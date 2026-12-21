@@ -363,3 +363,53 @@ def test_no_second_batch_when_the_first_is_already_good(server_key, fake_detecto
     with patch("httpx.AsyncClient.post", new=mock):
         client.post("/api/humanize", json={"text": SAMPLE_TEXT})
     assert mock.await_count == 3
+
+
+# --- spending guards, early preview -------------------------------------------------------------
+
+
+def test_humanize_is_limited_per_minute(server_key, fake_detector):
+    fake_detector.prob = 0.1
+    mock = _sequenced(*(["Candidate A."] * 60))
+    with patch("httpx.AsyncClient.post", new=mock):
+        codes = [client.post("/api/humanize", json={"text": SAMPLE_TEXT}).status_code for _ in range(7)]
+    assert codes[:6] == [200] * 6 and codes[6] == 429
+
+
+def test_daily_token_cap_stops_the_humanizer_and_counts_usage(server_key, fake_detector, monkeypatch):
+    from app import security
+    from app.main import get_settings
+
+    fake_detector.prob = 0.1
+    monkeypatch.setattr(get_settings(), "humanize_daily_token_cap", 500)
+    mock = _sequenced("Candidate A.", "Candidate B.", "Candidate C.")
+    with patch("httpx.AsyncClient.post", new=mock):
+        assert client.post("/api/humanize", json={"text": SAMPLE_TEXT}).status_code == 200
+    assert security.humanize_budget.used > 0  # tokens from that request were counted
+    security.humanize_budget.add(1000)
+    blocked = client.post("/api/humanize", json={"text": SAMPLE_TEXT})
+    assert blocked.status_code == 503 and "daily limit" in blocked.json()["detail"]
+    assert client.post("/api/humanize/stream", json={"text": SAMPLE_TEXT}).status_code == 503
+
+
+def test_daily_token_cap_of_zero_means_unlimited(server_key, fake_detector, monkeypatch):
+    from app import security
+    from app.main import get_settings
+
+    fake_detector.prob = 0.1
+    monkeypatch.setattr(get_settings(), "humanize_daily_token_cap", 0)
+    security.humanize_budget.add(10**9)
+    mock = _sequenced("Candidate A.", "Candidate B.", "Candidate C.")
+    with patch("httpx.AsyncClient.post", new=mock):
+        assert client.post("/api/humanize", json={"text": SAMPLE_TEXT}).status_code == 200
+
+
+def test_stream_previews_each_better_version_as_it_is_found(server_key, fake_detector):
+    fake_detector.by_marker = {"fast-paced": 0.9, "Candidate A": 0.7, "Candidate B": 0.5, "Candidate C": 0.6}
+    mock = _sequenced("Candidate A.", "Candidate B.", "Candidate C.")
+    with patch("httpx.AsyncClient.post", new=mock):
+        events = _events(client.post("/api/humanize/stream", json={"text": SAMPLE_TEXT}))
+    previews = [e for e in events if e.get("stage") == "preview"]
+    assert [p["score"] for p in previews] == sorted((p["score"] for p in previews), reverse=True)  # only ever better
+    assert previews and previews[-1]["text"] == "Candidate B."
+    assert all("text" in p and "voice" in p for p in previews)

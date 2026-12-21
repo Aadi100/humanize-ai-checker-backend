@@ -135,31 +135,32 @@ def is_humanizer_enabled() -> bool:
 
 
 def _system_prompt(tone: Tone, strength: Strength, voice: str = "") -> str:
+    # The rules come first and never change, so every call shares the same opening text and the API
+    # can reuse it from its prompt cache; tone, strength and voice (which differ) come last.
     return (
         "You are a skilled human editor. Rewrite the user's text so it reads as natural, specific, "
         "human writing.\n"
+        "Rules:\n"
+        "- Keep every fact, name, number, date, quotation and citation exactly as given. Add nothing "
+        "new and remove nothing.\n"
+        "- Keep the input's language, paragraph breaks, and any list or heading structure.\n"
+        "- Vary sentence length a lot: some of 4 to 7 words, some over 25, and never three sentences in "
+        "a row of similar length or long comma-joined strings. Whole sentences are the norm; a fragment "
+        "only now and then.\n"
+        "- Prefer plain, concrete words to generic filler, stock transitions and inflated vocabulary. "
+        "Use the ordinary word, not the elegant one.\n"
+        "- Avoid habits that mark machine writing: em dashes, semicolons, 'not X but Y' contrasts, tidy "
+        "lists of three, balanced paired clauses, and a neat summing-up line closing a paragraph. If the "
+        "original ends on a moral or takeaway, keep the idea but state it flatly, without a flourish.\n"
+        "- Do not repeat a distinctive word or phrase within one sentence or in two neighbouring "
+        "sentences.\n"
+        "- When the original lists several items or measures, keep them all but spread them across "
+        "sentences instead of one neat series.\n"
+        "- Write in the same person and point of view as the original.\n"
         f"Tone: {_TONE_GUIDANCE[tone]}.\n"
         f"{_STRENGTH_GUIDANCE[strength]}\n"
         + (f"{voice}\n" if voice else "")
-        + "Rules:\n"
-        "- Keep every fact, name, number, date, quotation and citation exactly as given. Do not add new "
-        "facts, examples or claims, and do not remove information.\n"
-        "- Keep the same language as the input, the same paragraph breaks, and any list or heading structure.\n"
-        "- Sentence length must vary a lot: some sentences of 4 to 7 words, some over 25. Never write "
-        "three sentences in a row of similar length, and never string long comma-joined sentences together. "
-        "Keep whole sentences the norm; use a fragment only now and then.\n"
-        "- Prefer plain, concrete words over generic filler, stock transitions and inflated vocabulary. "
-        "Use the ordinary word, not the elegant one.\n"
-        "- Avoid habits that mark machine writing: em dashes, semicolons, 'not X but Y' contrasts, tidy "
-        "lists of three, balanced paired clauses, and a neat summing-up line at the end of a paragraph. "
-        "If the original ends on a moral or takeaway, keep the idea but state it flatly, without a flourish.\n"
-        "- Do not repeat a distinctive word or phrase within one sentence or in two neighbouring sentences; "
-        "use a different word or restructure.\n"
-        "- When the original lists several items or measures, keep them all but do not present them as one "
-        "neat series; spread them across the sentence or into two sentences the way a person explaining "
-        "would.\n"
-        "- Write in the same person and point of view as the original.\n"
-        "- Output only the rewritten text, with no introduction, notes, quotation marks or markdown fences."
+        + "Output only the rewritten text: no introduction, notes, quotation marks or markdown fences."
     )
 
 
@@ -307,6 +308,13 @@ async def humanize_until_clear(
     truncated: list[tuple[str, str]] = []  # candidates cut off by the length limit
     errors: list[Exception] = []
     counts = {"written": 0, "total": 0, "skipped": 0}
+    best_rank = [float("inf")]  # best ranking score seen so far, for the early preview
+
+    def preview(content: str, rank: float, overall: float, voice: str) -> None:
+        """Let the page show the best version as soon as there is one, while the rest still runs."""
+        if rank < best_rank[0]:
+            best_rank[0] = rank
+            emit("preview", text=content, score=overall, voice=voice)
 
     async def write_wave(voices: list[tuple[str, str]]) -> bool:
         """Write one candidate per voice in parallel and score each as it arrives. Returns True when
@@ -339,6 +347,7 @@ async def humanize_until_clear(
                 rank = overall + choppiness_penalty(content)
                 complete.append((rank, overall, name, content))
                 emit("candidate_scored", done=len(complete), total=counts["total"], score=overall)
+                preview(content, rank, overall, name)
                 if rank <= EARLY_ACCEPT_SCORE:
                     early = True
                     break
@@ -401,6 +410,7 @@ async def humanize_until_clear(
             kept = refined_overall + choppiness_penalty(refined) < _ranking_score(best_check, best_text)
             if kept:
                 best_text, best_check = refined, await analyze(refined)
+                preview(best_text, _ranking_score(best_check, best_text), best_check.overall_score, "refined")
             emit("refined", round=refinements, score=refined_overall, kept=kept)
     except BaseException:
         await _cancel_all([*live, before_task])

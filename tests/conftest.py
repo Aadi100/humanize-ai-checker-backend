@@ -16,12 +16,14 @@ def reset_rate_limiters():
     for limiter in (
         security.check_rate_limiter,
         security.humanize_rate_limiter,
+        security.humanize_hourly_limiter,
         security.visit_rate_limiter,
         security.stats_rate_limiter,
         security.plagiarism_rate_limiter,
         security.contact_rate_limiter,
     ):
         limiter._hits.clear()
+    security.humanize_budget.reset()
 
 
 class FakeDetector:

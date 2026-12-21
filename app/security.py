@@ -1,6 +1,7 @@
 import ipaddress
 import re
 import time
+from datetime import datetime, timezone
 from collections import deque
 from threading import Lock
 from fastapi import HTTPException, Request
@@ -107,8 +108,46 @@ class SlidingWindowRateLimiter:
 
 
 check_rate_limiter = SlidingWindowRateLimiter(max_requests=60, window_seconds=60)
-humanize_rate_limiter = SlidingWindowRateLimiter(max_requests=25, window_seconds=60)
+# One humanize request can make up to eight paid API calls, so it is limited far harder than a check.
+humanize_rate_limiter = SlidingWindowRateLimiter(max_requests=6, window_seconds=60)
+humanize_hourly_limiter = SlidingWindowRateLimiter(max_requests=40, window_seconds=3600)
 visit_rate_limiter = SlidingWindowRateLimiter(max_requests=30, window_seconds=60)
 stats_rate_limiter = SlidingWindowRateLimiter(max_requests=20, window_seconds=60)
 plagiarism_rate_limiter = SlidingWindowRateLimiter(max_requests=10, window_seconds=60)
 contact_rate_limiter = SlidingWindowRateLimiter(max_requests=3, window_seconds=600)
+
+
+class DailyTokenBudget:
+    """Counts tokens spent on the rewriting API today (UTC) so a traffic spike or a script can't run up
+    the bill. In memory, so it starts again from zero when the service restarts."""
+
+    def __init__(self) -> None:
+        self._lock = Lock()
+        self._day = None
+        self._used = 0
+
+    def _roll(self) -> None:
+        today = datetime.now(timezone.utc).date()
+        if today != self._day:
+            self._day, self._used = today, 0
+
+    @property
+    def used(self) -> int:
+        with self._lock:
+            self._roll()
+            return self._used
+
+    def add(self, tokens: int) -> None:
+        with self._lock:
+            self._roll()
+            self._used += max(0, int(tokens))
+
+    def exhausted(self, cap: int) -> bool:
+        return cap > 0 and self.used >= cap
+
+    def reset(self) -> None:
+        with self._lock:
+            self._day, self._used = None, 0
+
+
+humanize_budget = DailyTokenBudget()

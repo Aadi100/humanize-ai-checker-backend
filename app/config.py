@@ -32,6 +32,9 @@ class Settings(BaseSettings):
 
     # Plagiarism checker web search (Tavily Search API, https://tavily.com). Empty key disables it.
     tavily_api_key: SecretStr = SecretStr("")
+    # Spending guard for the rewriting API: most tokens the humanizer may use per UTC day, counted
+    # in this process (it restarts at zero when the service restarts). 0 turns the guard off.
+    humanize_daily_token_cap: int = Field(default=5_000_000, ge=0)
     plagiarism_max_web_queries: int = Field(default=16, ge=1, le=40)
 
     model_config = SettingsConfigDict(

@@ -23,6 +23,8 @@ from app.security import (
     check_rate_limiter,
     contact_rate_limiter,
     get_client_ip,
+    humanize_budget,
+    humanize_hourly_limiter,
     humanize_rate_limiter,
     plagiarism_rate_limiter,
     stats_rate_limiter,
@@ -166,6 +168,11 @@ async def check_text_stream(request: Request, payload: CheckRequest, background:
 def _require_humanizer() -> None:
     if not is_humanizer_enabled():
         raise HTTPException(status_code=503, detail="The humanizer isn't enabled on this server yet.")
+    if humanize_budget.exhausted(get_settings().humanize_daily_token_cap):
+        raise HTTPException(
+            status_code=503,
+            detail="The humanizer has reached its daily limit. Please try again tomorrow.",
+        )
     detector.assert_ready()  # don't spend rewrite credit when the result couldn't be checked
 
 
@@ -180,6 +187,7 @@ async def _run_humanize(
         quick_score=lambda candidate, background=False: run_in_threadpool(overall_score, candidate, None, background),
         emit=emit,
     )
+    humanize_budget.add(usage.tokens_in + usage.tokens_out)
     background.add_task(
         analytics_service.record_event,
         "humanize",
@@ -202,13 +210,13 @@ async def _run_humanize(
     )
 
 
-@app.post("/api/humanize", response_model=HumanizeResponse, dependencies=[Depends(humanize_rate_limiter.check)])
+@app.post("/api/humanize", response_model=HumanizeResponse, dependencies=[Depends(humanize_rate_limiter.check), Depends(humanize_hourly_limiter.check)])
 async def humanize_text(request: Request, payload: HumanizeRequest, background: BackgroundTasks) -> HumanizeResponse:
     _require_humanizer()
     return await _run_humanize(request, payload, background)
 
 
-@app.post("/api/humanize/stream", dependencies=[Depends(humanize_rate_limiter.check)])
+@app.post("/api/humanize/stream", dependencies=[Depends(humanize_rate_limiter.check), Depends(humanize_hourly_limiter.check)])
 async def humanize_text_stream(
     request: Request, payload: HumanizeRequest, background: BackgroundTasks
 ) -> StreamingResponse:
