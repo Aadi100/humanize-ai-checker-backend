@@ -96,13 +96,14 @@ async def humanize_report(ai: dict[str, str], combos: list[tuple[str, str]], lim
                 "seconds": round(time.monotonic() - started, 1),
                 "tokens_in": usage.tokens_in,
                 "tokens_out": usage.tokens_out,
+                "tokens_cached": usage.tokens_cached,
                 "output": output,  # kept so a poor score can be read, not just counted (results/ is git-ignored)
                 "notes": notes,
             }
             rows.append(row)
             print(
                 f"  {name:32} {tone}:{strength:6} {row['before']:5.1f} -> {row['after']:5.1f}"
-                f"  {row['seconds']:5.1f}s  {usage.tokens_in}+{usage.tokens_out} tok"
+                f"  {row['seconds']:5.1f}s  {usage.tokens_in}+{usage.tokens_out} tok ({usage.tokens_cached} cached)"
             )
     return {"rows": rows, **summarize(rows)}
 
@@ -121,6 +122,7 @@ def summarize(rows: list[dict]) -> dict:
         "pass_rate": sum(a < PASS_SCORE for a in after) / len(after),
         "median_seconds": statistics.median(r["seconds"] for r in done),
         "tokens_per_text": round(sum(r["tokens_in"] + r["tokens_out"] for r in done) / len(done)),
+        "cached_share": round(sum(r.get("tokens_cached", 0) for r in done) / max(sum(r["tokens_in"] for r in done), 1), 2),
     }
 
 
@@ -180,7 +182,7 @@ def main() -> int:
             print(
                 f"  {hum['count']} texts: median {hum['median_before']:.1f} -> {hum['median_after']:.1f}, "
                 f"worst {hum['worst_after']:.1f}, {hum['pass_rate']:.0%} under {PASS_SCORE:.0f}%, "
-                f"median {hum['median_seconds']}s, ~{hum['tokens_per_text']} tokens per text"
+                f"median {hum['median_seconds']}s, ~{hum['tokens_per_text']} tokens per text, {hum['cached_share']:.0%} of input cached"
             )
 
     if args.save:

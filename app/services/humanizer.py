@@ -27,7 +27,7 @@ from fastapi import HTTPException
 from app.config import get_settings
 from app.schemas import CheckResponse
 from app.security import validate_api_key
-from app.services.checker import HIGH, MEDIUM
+from app.services.checker import HIGH, MEDIUM, MIN_PASSAGE_WORDS
 
 Tone = Literal["natural", "casual", "professional", "academic"]
 Strength = Literal["light", "medium", "strong"]
@@ -122,12 +122,14 @@ class TokenUsage:
     tokens_in: int = 0
     tokens_out: int = 0
     api_calls: int = 0
+    tokens_cached: int = 0  # part of tokens_in the API served from its prompt cache (billed far lower)
 
     def add(self, usage: dict | None) -> None:
         self.api_calls += 1
         if isinstance(usage, dict):
             self.tokens_in += int(usage.get("prompt_tokens") or 0)
             self.tokens_out += int(usage.get("completion_tokens") or 0)
+            self.tokens_cached += int(usage.get("prompt_cache_hit_tokens") or 0)
 
 
 def is_humanizer_enabled() -> bool:
@@ -141,8 +143,8 @@ def _system_prompt(tone: Tone, strength: Strength, voice: str = "") -> str:
         "You are a skilled human editor. Rewrite the user's text so it reads as natural, specific, "
         "human writing.\n"
         "Rules:\n"
-        "- Keep every fact, name, number, date, quotation and citation exactly as given. Add nothing "
-        "new and remove nothing.\n"
+        "- Keep every fact, name, number, date, quotation and citation exactly as given. Do not add new "
+        "facts, examples or claims, and do not remove information.\n"
         "- Keep the input's language, paragraph breaks, and any list or heading structure.\n"
         "- Vary sentence length a lot: some of 4 to 7 words, some over 25, and never three sentences in "
         "a row of similar length or long comma-joined strings. Whole sentences are the norm; a fragment "
@@ -232,14 +234,20 @@ def _refinement_message(draft: str, check: CheckResponse) -> str:
     flagged = [s.text for s in check.sentences if s.ai_score >= HIGH][:10] or [
         s.text for s in check.sentences if s.ai_score >= MEDIUM
     ][:10]
+    head = (
+        f"An AI-writing detector rates this draft {check.overall_score:.0f}% AI-like. Rewrite it, changing "
+        "wording, sentence boundaries and rhythm thoroughly: split or merge sentences, start them "
+        "differently, put the detail before the point, and make neighbouring sentence lengths uneven. "
+        "Keep every fact and idea. Output the whole draft with the changes applied."
+    )
+    if sum(len(t) for t in flagged) >= 0.7 * len(draft):
+        # Nearly everything is flagged, so listing the passages would just send the draft twice.
+        return f"{head}\n\nDRAFT:\n{draft}"
     flagged_block = "\n".join(f"- {t}" for t in flagged)
     return (
-        f"An AI-writing detector rates this draft {check.overall_score:.0f}% AI-like. The passages it "
-        "flags are listed below. Rewrite ONLY those passages, changing their wording, sentence boundaries "
-        "and rhythm thoroughly: split or merge them, start them differently, put the detail before the "
-        "point, and make neighbouring sentence lengths uneven. Leave every other sentence of the draft "
-        "exactly as it is. Keep every fact and idea. Output the whole draft with the changes applied.\n\n"
-        f"FLAGGED PASSAGES:\n{flagged_block}\n\nDRAFT:\n{draft}"
+        head.replace("Rewrite it,", "Rewrite ONLY the flagged passages below,")
+        + " Leave every other sentence exactly as it is."
+        + f"\n\nFLAGGED PASSAGES:\n{flagged_block}\n\nDRAFT:\n{draft}"
     )
 
 
@@ -387,7 +395,10 @@ async def humanize_until_clear(
 
         first_score = best_check.overall_score
         refinements = 0
-        while best_check.overall_score >= TARGET_SCORE and refinements < MAX_REFINEMENTS:
+        # A draft under two passages long is one passage to the detector, so "refine the flagged
+        # passages" would only be another full rewrite of a draft that is already the best of six.
+        refinable = len(text.split()) >= 2 * MIN_PASSAGE_WORDS
+        while refinable and best_check.overall_score >= TARGET_SCORE and refinements < MAX_REFINEMENTS:
             if time.monotonic() - started > TIME_BUDGET_SECONDS:
                 break
             emit("refining", round=refinements + 1, of=MAX_REFINEMENTS, score=best_check.overall_score)

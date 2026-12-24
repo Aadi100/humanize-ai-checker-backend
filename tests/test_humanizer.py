@@ -12,6 +12,7 @@ SAMPLE_TEXT = (
     "In today's fast-paced world, it is important to note that teams utilize automation. "
     "Furthermore, they do not always delve into why a workflow cannot scale."
 )
+LONG_TEXT = " ".join([SAMPLE_TEXT] * 4)  # long enough (100 words) to be refined
 REWRITE = "Teams use automation a lot. They don't always stop to ask why a workflow won't scale."
 
 
@@ -155,10 +156,10 @@ def test_still_flagged_result_gets_targeted_refinement(server_key, fake_detector
     fake_detector.by_marker = {"fast-paced": 0.9, "Candidate": 0.8, "Second": 0.85, "Refined": 0.25}
     mock = _sequenced("Candidate A.", "Candidate B.", "Candidate C.", "Second A.", "Second B.", "Second C.", "Refined text.")
     with patch("httpx.AsyncClient.post", new=mock):
-        data = client.post("/api/humanize", json={"text": SAMPLE_TEXT}).json()
+        data = client.post("/api/humanize", json={"text": LONG_TEXT}).json()
     assert mock.await_count == 7  # 3 candidates + 3 from the second batch + 1 refinement
     refine_call = mock.call_args_list[6].kwargs["json"]["messages"][1]["content"]
-    assert "Rewrite ONLY those passages" in refine_call
+    assert "DRAFT:" in refine_call and "FLAGGED PASSAGES" not in refine_call  # all flagged: no second copy
     assert "Candidate A." in refine_call  # refines the best draft, not the original
     assert data["humanized_text"] == "Refined text."
     assert data["after_check"]["overall_score"] == 25.0
@@ -169,7 +170,7 @@ def test_worse_refinement_never_replaces_better_draft(server_key, fake_detector)
     fake_detector.by_marker = {"fast-paced": 0.9, "Candidate": 0.5, "Second": 0.9, "Worse": 0.9}
     mock = _sequenced("Candidate A.", "Candidate B.", "Candidate C.", "Second A.", "Second B.", "Second C.", "Worse one.", "Worse two.")
     with patch("httpx.AsyncClient.post", new=mock):
-        data = client.post("/api/humanize", json={"text": SAMPLE_TEXT}).json()
+        data = client.post("/api/humanize", json={"text": LONG_TEXT}).json()
     assert mock.await_count == 8  # 3 candidates + 3 second-batch + MAX_REFINEMENTS
     assert data["humanized_text"] == "Candidate A."
 
@@ -197,7 +198,7 @@ def test_token_usage_is_summed_over_every_call_and_recorded(server_key, fake_det
     fake_detector.by_marker = {"fast-paced": 0.9, "Candidate": 0.8, "Second": 0.85, "Refined": 0.2}
     mock = _sequenced("Candidate A.", "Candidate B.", "Candidate C.", "Second A.", "Second B.", "Second C.", "Refined text.")
     with patch("httpx.AsyncClient.post", new=mock):
-        assert client.post("/api/humanize", json={"text": SAMPLE_TEXT}).status_code == 200
+        assert client.post("/api/humanize", json={"text": LONG_TEXT}).status_code == 200
     kwargs = record.await_args.kwargs
     assert kwargs["tokens_in"] == 700   # 7 calls x 100 prompt tokens
     assert kwargs["tokens_out"] == 280  # 7 calls x 40 completion tokens
@@ -301,7 +302,7 @@ def test_humanize_stream_reports_each_stage_then_the_result(server_key, fake_det
     fake_detector.by_marker = {"fast-paced": 0.9, "Candidate": 0.8, "Second": 0.85, "Refined": 0.25}
     mock = _sequenced("Candidate A.", "Candidate B.", "Candidate C.", "Second A.", "Second B.", "Second C.", "Refined text.")
     with patch("httpx.AsyncClient.post", new=mock):
-        events = _events(client.post("/api/humanize/stream", json={"text": SAMPLE_TEXT}))
+        events = _events(client.post("/api/humanize/stream", json={"text": LONG_TEXT}))
     stages = [e["stage"] for e in events if e["type"] == "progress"]
     for expected in ("writing", "writing_more", "candidate_written", "candidate_scored", "picked", "analyzing_winner", "refining", "refined"):
         assert expected in stages, expected
@@ -413,3 +414,35 @@ def test_stream_previews_each_better_version_as_it_is_found(server_key, fake_det
     assert [p["score"] for p in previews] == sorted((p["score"] for p in previews), reverse=True)  # only ever better
     assert previews and previews[-1]["text"] == "Candidate B."
     assert all("text" in p and "voice" in p for p in previews)
+
+
+def test_refinement_message_lists_flagged_passages_only_when_it_saves_nothing_to_drop_them():
+    from types import SimpleNamespace as NS
+
+    from app.services.humanizer import _refinement_message
+
+    draft = "Calm opening line that is fine here. " * 5 + "Flagged sentence about synergy."
+    mixed = NS(overall_score=60.0, sentences=[NS(text="Flagged sentence about synergy.", ai_score=90.0), NS(text="Calm.", ai_score=5.0)])
+    msg = _refinement_message(draft, mixed)
+    assert "Rewrite ONLY the flagged passages" in msg and "FLAGGED PASSAGES:\n- Flagged sentence about synergy." in msg
+    all_flagged = NS(overall_score=95.0, sentences=[NS(text=draft, ai_score=95.0)])
+    msg = _refinement_message(draft, all_flagged)
+    assert "FLAGGED PASSAGES" not in msg and msg.count(draft) == 1  # the draft is sent once
+
+
+def test_short_text_is_not_refined(server_key, fake_detector):
+    fake_detector.prob = 0.8
+    mock = _sequenced("Candidate A.", "Candidate B.", "Candidate C.", "Second A.", "Second B.", "Second C.", "Refined text.")
+    with patch("httpx.AsyncClient.post", new=mock):
+        data = client.post("/api/humanize", json={"text": SAMPLE_TEXT}).json()
+    assert mock.await_count == 6  # two batches, no refinement: it would only repeat a full rewrite
+    assert not any("rewritten" in n and "more time" in n for n in data["notes"])
+
+
+def test_cached_prompt_tokens_are_counted(server_key, fake_detector):
+    from app.services.humanizer import TokenUsage
+
+    usage = TokenUsage()
+    usage.add({"prompt_tokens": 500, "completion_tokens": 40, "prompt_cache_hit_tokens": 380})
+    usage.add({"prompt_tokens": 500, "completion_tokens": 40})
+    assert (usage.tokens_in, usage.tokens_cached) == (1000, 380)
